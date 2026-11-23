@@ -102,13 +102,57 @@ def auth_register(body: RegisterIn) -> dict[str, Any]:
     return {"ok": True, "message": "注册成功"}
 
 
+def _dualcn_backend_url() -> str:
+    """dualcn 是三端唯一权威认证源；本地默认 8080，生产由环境变量指向反代地址。"""
+    return os.getenv("DUALCN_BACKEND_URL", "http://127.0.0.1:8080").rstrip("/")
+
+
+def _verify_with_dualcn(username: str, password: str) -> dict[str, Any] | None:
+    """用 dualcn backend 的 /api/auth/login 校验账号密码。不可达时返回 None 走本地兜底。"""
+    url = _dualcn_backend_url() + "/api/auth/login"
+    try:
+        payload = json.dumps({"username": username, "password": password}).encode()
+        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode())
+        if data.get("token") and data.get("user_id"):
+            return data
+    except Exception as exc:
+        logger.info("[统一登录] dualcn 校验不可用，走本地兜底: %s", exc)
+    return None
+
+
+def _local_user_for(username: str) -> str:
+    """按用户名映射到 8104 本地 user_id；不存在则建影子账号（无密码，认证已由 dualcn 完成）。"""
+    uid = store.user_id_by_username(username)
+    if uid:
+        return uid
+    # 复用 register_user 建账号（随机密码），随后由 dualcn 负责鉴权
+    try:
+        uid, _ = store.register_user(username, secrets.token_urlsafe(24))
+        return uid
+    except ValueError:
+        uid = store.user_id_by_username(username)
+        if uid:
+            return uid
+        raise
+
+
 @router.post("/api/auth/login")
 def auth_login(body: LoginIn) -> dict[str, Any]:
+    # 1) 优先用 dualcn 账号密码校验（三端统一）
+    unified = _verify_with_dualcn(body.username, body.password)
+    if unified is not None:
+        local_uid = _local_user_for(body.username)
+        token = store.create_session_token(local_uid)
+        return {"user_id": local_uid, "token": token,
+                "username": body.username, "source": "dualcn"}
+    # 2) dualcn 不可达时用本地账号兜底（保证离线/开发环境可用）
     result = store.login(body.username, body.password)
     if not result:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "用户名或密码错误")
     user_id, token = result
-    return {"user_id": user_id, "token": token}
+    return {"user_id": user_id, "token": token, "source": "local"}
 
 
 @router.get("/api/auth/me")
