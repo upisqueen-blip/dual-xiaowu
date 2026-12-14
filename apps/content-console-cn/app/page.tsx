@@ -1255,7 +1255,7 @@ const SCENE_MODES: Record<SceneKey, { a: { key: string; label: string }[]; b: { 
   system: {
     a: [
       { key: "xiaowu-today", label: "小悟今日（日期 + 今日安排 + 电量）" },
-      { key: "welcome", label: "欢迎页（品牌 + 配网引导）" },
+      { key: "welcome", label: "产品引导（一体双屏介绍）" },
       { key: "notes", label: "便签" },
       { key: "album", label: "相册" },
     ],
