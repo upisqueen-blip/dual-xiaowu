@@ -45,7 +45,7 @@ store = Store(settings.database_path)
 # 8 字截断 → "xiaowu-t"），看起来像乱码。这里给已知模式一个正经名字。
 _MODE_TITLES = {
     "xiaowu-today": "小悟今日",
-    "welcome": "欢迎页",
+    "welcome": "产品引导",
     "notes": "便签",
     "album": "相册",
     "album-tf": "TF 卡相册",
@@ -347,7 +347,7 @@ def preview(
     if aMode or bMode or sceneKey:
         sk = (sceneKey or "system").strip() or "system"
         # 系统场景（默认场景）的 A/B 兜底：A 小悟今日首页、B 天气。
-        default_a = "xiaowu-today" if sk == "system" else "finance-watch"
+        default_a = "welcome" if sk == "system" else "finance-watch"
         default_b = "weather" if sk == "system" else "finance-trend"
         # 用真实 mac 而非 "DEMO"：番茄钟等「按设备状态出图」的模式要读到该设备的会话，
         # 否则后台切到 pomodoro 只会看到一张「未开始」的空卡。

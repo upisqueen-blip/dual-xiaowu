@@ -969,91 +969,112 @@ def _paste_logo(img: Image.Image, x: int, y: int, width: int, height: int, ink: 
     return True
 
 
+# 品牌 logo（水滴 + 猴脸 + AI 芯片）的宽高比，与 assets/logo-mark.png 一致。
+# 换 logo 图时同步改这里，否则贴图会被横向压扁。
+_LOGO_ASPECT = 0.812
+
+
 def _render_welcome(w: int, h: int, colors: int, battery: Optional[int] = None,
                     mac: str = "", title: str = "小悟 AI") -> Image.Image:
-    """系统场景 A 屏：欢迎页。
+    """A 屏：产品引导页（一体双屏介绍）。
 
-    出厂/未配置设备的第一眼只讲三件事——这是谁、怎么唤醒、去哪配置。
-    不依赖任何内容数据，断网也能出图（固件另有内置烘焙欢迎页做更深一层的兜底）。
-    黑白 1bpp 友好：全部实心/描边图形，不使用灰阶。
+    出厂/首次开机、以及后台把 A 屏显式选成「产品引导」时走这一页。它要在
+    一块 400x300 的黑白屏上讲清三件事：**这是什么产品、怎么唤醒、能配哪些场景**。
+    不依赖任何内容数据，断网也能出图（固件另有内置烘焙页做更深一层兜底）。
+
+    黑白 1bpp 友好：全部实心/描边图形，不用灰阶；场景用描边胶囊排列，
+    比纯文字列表更容易一眼扫完。
     """
     s = w / 400.0
     img = _palette_p_image(w, h, colors) if colors >= 3 else Image.new("1", (w, h), 1)
     draw = ImageDraw.Draw(img)
     fg = 0
     wht = 1
-    f_brand = _load_serif(max(18, int(33 * s)), bold=True)
-    f_sub = _load_cjk(max(9, int(12 * s)))
+    f_brand = _load_serif(max(18, int(28 * s)), bold=True)
+    f_sub = _load_cjk(max(9, int(11 * s)))
     f_meta = _load_cjk(max(8, int(10 * s)))
-    f_body = _load_cjk(max(10, int(13 * s)))
+    f_label = _load_cjk(max(9, int(11 * s)))
+    f_hero = _load_serif(max(15, int(22 * s)), bold=True)
+    f_chip = _load_cjk(max(10, int(13 * s)))
+
+    pad = int(16 * s)
 
     # ── 顶部：英文小标 + 日期 ────────────────────────────────
-    draw.text((int(16 * s), int(11 * s)), "XIAOWU AI", fill=fg, font=f_meta)
+    draw.text((pad, int(8 * s)), "XIAOWU AI", fill=fg, font=f_meta)
     today = datetime.now().strftime("%m月%d日")
-    draw.text((w - int(16 * s) - _text_w(draw, today, f_meta), int(11 * s)),
+    draw.text((w - pad - _text_w(draw, today, f_meta), int(8 * s)),
               today, fill=fg, font=f_meta)
-    draw.line([(int(16 * s), int(27 * s)), (w - int(16 * s), int(27 * s))],
-              fill=fg, width=1)
+    draw.line([(pad, int(26 * s)), (w - pad, int(26 * s))], fill=fg, width=1)
 
-    # ── 中上：品牌 logo + 名称（整组水平居中）────────────────
-    logo_h = int(104 * s)
-    logo_w = int(logo_h * 0.715)  # 与 logo-mark.png 原始比例一致
-    gap = int(16 * s)
-    brand_w = _text_w(draw, title[:8], f_brand)
-    sub_text = "森穹小悟 · 双屏墨水屏"
-    sub_w = _text_w(draw, sub_text, f_sub)
-    text_w = max(brand_w, sub_w)
-    group_w = logo_w + gap + text_w
-    bx = max(int(16 * s), (w - group_w) // 2)
-    by = int(44 * s)
+    # ── 品牌行：logo 贴左边，名称与副标排在右面 ──────────────
+    logo_h = int(84 * s)
+    logo_w = int(logo_h * _LOGO_ASPECT)
+    bx, by = pad, int(33 * s)
     if not _paste_logo(img, bx, by, logo_w, logo_h, fg):
         # 兜底：抽象双屏图标（logo 资源缺失时仍要有品牌感）
-        bw, bh = int(52 * s), int(39 * s)
+        bw, bh = int(50 * s), int(38 * s)
         off = int(7 * s)
-        draw.rounded_rectangle([bx + off, by - off + int(20 * s), bx + bw + off, by + bh - off + int(20 * s)],
+        draw.rounded_rectangle([bx + off, by - off + int(19 * s),
+                                bx + bw + off, by + bh - off + int(19 * s)],
                                radius=int(3 * s), outline=fg, width=max(1, int(2 * s)))
-        draw.rounded_rectangle([bx, by + int(20 * s), bx + bw, by + bh + int(20 * s)],
+        draw.rounded_rectangle([bx, by + int(19 * s), bx + bw, by + bh + int(19 * s)],
                                radius=int(3 * s), fill=fg)
         for i in range(3):
-            ly = by + int((31 + i * 9) * s)
+            ly = by + int((30 + i * 9) * s)
             draw.line([(bx + int(8 * s), ly), (bx + bw - int(8 * s), ly)],
                       fill=wht, width=max(1, int(2 * s)))
 
-    tx = bx + logo_w + gap
-    draw.text((tx, by + int(22 * s)), title[:8], fill=fg, font=f_brand)
-    draw.text((tx, by + int(70 * s)), sub_text, fill=fg, font=f_sub)
+    tx = bx + logo_w + int(14 * s)
+    draw.text((tx, by + int(3 * s)), title[:8], fill=fg, font=f_brand)
+    draw.text((tx, by + int(44 * s)), "一体双屏墨水屏 · 森穹小悟", fill=fg, font=f_sub)
+    draw.text((tx, by + int(62 * s)), "XiaoWu Dual-Screen E-Ink", fill=fg, font=f_meta)
 
-    draw.line([(int(16 * s), int(158 * s)), (w - int(16 * s), int(158 * s))],
+    draw.line([(pad, int(124 * s)), (w - pad, int(124 * s))],
               fill=fg, width=max(1, int(2 * s)))
 
-    # ── 引导三行：圆点 + 文案 ────────────────────────────────
-    guides = [
-        "长按 OK 键，说「你好小悟」",
-        "浏览器打开 xiaowuai.vip 配双屏",
-        "TF 卡放图，B 屏可当相册",
-    ]
-    gy = int(168 * s)
-    step = int(31 * s)
-    for i, line in enumerate(guides):
-        y = gy + i * step
-        r = max(2, int(3 * s))
-        cy = y + f_body.size // 2
-        draw.ellipse([int(20 * s) - r, cy - r, int(20 * s) + r, cy + r], fill=fg)
-        draw.text((int(32 * s), y), line[:26], fill=fg, font=f_body)
+    # ── 语音唤醒（本页视觉重点：唤醒词比任何说明都重要）──────
+    y = int(132 * s)
+    draw.text((pad, y + int(6 * s)), "语音唤醒", fill=fg, font=f_label)
+    hx = pad + _text_w(draw, "语音唤醒", f_label) + int(12 * s)
+    draw.text((hx, y), "你好小悟", fill=fg, font=f_hero)
+    bar_w = _text_w(draw, "你好小悟", f_hero)
+    bar_y = y + int(28 * s)
+    draw.rectangle([hx, bar_y, hx + bar_w, bar_y + max(2, int(3 * s))], fill=fg)
+
+    # ── 后台可配置场景（两行三列，描边胶囊）──────────────────
+    y = int(170 * s)
+    draw.text((pad, y), "后台可配置场景", fill=fg, font=f_label)
+    hint = "也可自定义"
+    draw.text((w - pad - _text_w(draw, hint, f_label), y), hint, fill=fg, font=f_label)
+
+    chips = ["养生", "家庭场景", "理财炒股", "传统文化", "学习场景", "办公场景"]
+    gap = int(7 * s)
+    chip_h = int(30 * s)
+    gap_y = int(7 * s)
+    chip_w = (w - pad * 2 - gap * 2) // 3
+    top = int(190 * s)
+    for index, label in enumerate(chips):
+        row, col = divmod(index, 3)
+        x0 = pad + col * (chip_w + gap)
+        y0 = top + row * (chip_h + gap_y)
+        draw.rectangle([x0, y0, x0 + chip_w - 1, y0 + chip_h],
+                       outline=fg, width=max(1, int(2 * s)))
+        tw = _text_w(draw, label, f_chip)
+        draw.text((x0 + (chip_w - tw) // 2,
+                   y0 + (chip_h - f_chip.size) // 2 - int(2 * s)),
+                  label, fill=fg, font=f_chip)
 
     # ── 底部：尾号 / 网址（居中）/ 电量（右对齐）────────────
-    draw.line([(int(16 * s), h - int(26 * s)), (w - int(16 * s), h - int(26 * s))],
-              fill=fg, width=1)
+    draw.line([(pad, h - int(26 * s)), (w - pad, h - int(26 * s))], fill=fg, width=1)
     tail = str(mac or "").replace(":", "").strip().upper()
     # 只有真正的 MAC 才显示尾号；预览用的占位串（DEMO 等）不显示，避免出图上出现「尾号 DEMO」
     if len(tail) >= 4 and all(c in "0123456789ABCDEF" for c in tail):
-        draw.text((int(16 * s), h - int(19 * s)), f"尾号 {tail[-4:]}",
-                  fill=fg, font=f_meta)
+        draw.text((pad, h - int(19 * s)), f"尾号 {tail[-4:]}", fill=fg, font=f_meta)
     site = "xiaowuai.vip"
     draw.text(((w - _text_w(draw, site, f_meta)) // 2, h - int(19 * s)),
               site, fill=fg, font=f_meta)
     if battery is not None:
-        _draw_battery_with_text(draw, w - int(16 * s), h - int(14 * s), s,
+        _draw_battery_with_text(draw, w - pad, h - int(14 * s), s,
                                 battery, f_meta, fg)
     return img
 
@@ -1135,7 +1156,7 @@ def _render_xiaowu_today(cfg_root: dict, a_cfg: dict, w: int, h: int, colors: in
 
     # ── 品牌行：logo + 标题 + 副标（左对齐，logo 贴边）────────
     logo_h = int(58 * s)
-    logo_w = int(logo_h * 0.715)
+    logo_w = int(logo_h * _LOGO_ASPECT)
     bx, by = int(16 * s), int(36 * s)
     if not _paste_logo(img, bx, by, logo_w, logo_h, fg):
         # logo 资源缺失时的兜底：实心圆 + 两条白线，保持品牌位不空着
@@ -1808,9 +1829,11 @@ def _render_dual_screen_inner(mac: str, screen: str, w: int, h: int, colors: int
             scene_key = str(cfg_root.get("sceneKey") or DEFAULT_SCENE_KEY)
             scene_cfg = (cfg_root.get("config") or {}).get(scene_key) or {}
             a_cfg = scene_cfg.get("a") or {}
-            # 系统场景 A 屏默认「小悟今日」首页（日期/今日安排/电量）——绑定后的
-            # 日常态；「欢迎页」保留给出厂与配网阶段，需要时在后台显式选择。
-            mode = str(a_cfg.get("mode") or ("xiaowu-today" if scene_key == "system" else "notes"))
+            # 系统场景 A 屏默认「产品引导页」：一体双屏是什么、怎么唤醒、能配哪些
+            # 场景。绑定后内容为空时，「小悟今日」只会显示「今天没有安排」，信息量
+            # 远不如引导页；后台仍可把 a.mode 显式设成 xiaowu-today 换回日常首页。
+            # B 屏默认仍是 weather（见下方 b_mode），天气不动。
+            mode = str(a_cfg.get("mode") or ("welcome" if scene_key == "system" else "notes"))
             # 系统场景 A 屏：欢迎页（品牌 + 唤醒方式 + 配置入口），不依赖任何内容数据。
             if mode == "welcome":
                 return _render_welcome(w, h, colors, battery=battery, mac=mac)
