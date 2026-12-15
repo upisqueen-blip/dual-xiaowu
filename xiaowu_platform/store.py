@@ -412,10 +412,13 @@ class Store:
             return db.execute("SELECT 1 FROM device_bindings WHERE user_id=? AND device_id=?", (user_id, device_id)).fetchone() is not None
 
     def device_owner(self, device_id: str) -> str | None:
-        """返回设备当前绑定的账号（未绑定为 None）。"""
+        """返回设备当前绑定的账号（未绑定为 None）。兼容冒号 / 纯十六进制两种写法。"""
         with self.connect() as db:
-            row = db.execute("SELECT user_id FROM device_bindings WHERE device_id=?", (device_id,)).fetchone()
-        return row["user_id"] if row else None
+            for cand in _mac_candidates(device_id):
+                row = db.execute("SELECT user_id FROM device_bindings WHERE device_id=?", (cand,)).fetchone()
+                if row:
+                    return row["user_id"]
+        return None
 
     # ── 确权层：配对码（pairing code）+ 应用-设备授权（grant）────────────────
     # 平台只回答「这条数据可以显示在哪块屏」：由已登录用户一次性确认，建立

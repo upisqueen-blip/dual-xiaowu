@@ -24,6 +24,12 @@ from fastapi.responses import JSONResponse
 from .data_api import validate_card
 from .render import (
     _render_data_card,
+    _render_fate_bazi,
+    _render_fate_bazi_yun,
+    _render_fate_sign,
+    _render_fate_ziwei,
+    _render_fate_ziwei_yun,
+    archive_fate_profile,
     image_to_bmp_bytes,
     image_to_png_bytes,
     image_to_raw_2bpp,
@@ -74,6 +80,12 @@ _MODE_TITLES = {
     "office": "工作信息",
     "pomodoro": "专注番茄",
     "dashboard": "总览",
+    "fate-bazi": "四柱八字命盘",
+    "fate-ziwei": "紫微十二宫",
+    "fate-bazi-yun": "八字流运",
+    "fate-ziwei-yun": "紫微流运",
+    "fate-sign": "流年运势",
+    "ziwei": "紫微十二宫（四色）",
 }
 router = APIRouter(tags=["render"])
 
@@ -347,8 +359,28 @@ def preview(
     if aMode or bMode or sceneKey:
         sk = (sceneKey or "system").strip() or "system"
         # 系统场景（默认场景）的 A/B 兜底：A 小悟今日首页、B 天气。
-        default_a = "welcome" if sk == "system" else "finance-watch"
-        default_b = "weather" if sk == "system" else "finance-trend"
+        default_a = ("welcome" if sk == "system"
+                     else "fate-sign" if sk == "fate" else "finance-watch")
+        default_b = ("weather" if sk == "system"
+                     else "fate-bazi" if sk == "fate" else "finance-trend")
+        # 传统文化：现默认 A=星座摘要+流年曲线、B=四柱命盘；只传一侧时按同一体系补齐。
+        if sk == "fate":
+            if aMode and not bMode:
+                if aMode in ("fate-ziwei", "ziwei"):
+                    default_b = "fate-ziwei-yun"
+                elif aMode in ("fate-sign",):
+                    default_b = "fate-bazi"
+                else:  # A=四柱八字旧版式 → 配八字流运
+                    default_b = "fate-bazi-yun"
+            if bMode and not aMode:
+                if bMode in ("fate-ziwei-yun", "ziwei", "ziwei-yun"):
+                    default_a = "fate-ziwei"
+                elif bMode in ("fate-bazi", "bazi"):
+                    default_a = "fate-sign"
+                elif bMode == "fate-bazi-yun":
+                    default_a = "fate-bazi"
+                else:
+                    default_a = "fate-sign"
         # 用真实 mac 而非 "DEMO"：番茄钟等「按设备状态出图」的模式要读到该设备的会话，
         # 否则后台切到 pomodoro 只会看到一张「未开始」的空卡。
         mac_code = (mac or "DEMO").strip().upper()
@@ -479,3 +511,108 @@ def _today() -> str:
 def _weekday_grid() -> list[dict]:
     sample = ["语文", "数学", "英语", "体育"]
     return [{"name": sample[i % len(sample)], "teacher": "王老师", "room": f"{i+1}01"} for i in range(4)]
+
+
+# ── 传统文化 · 命理排盘 ────────────────────────────────────────
+def _fate_profile_of(payload: dict) -> dict:
+    """从设备 payload 里取出生信息：优先场景配置，其次内容管理。"""
+    fate_cfg = ((payload.get("config") or {}).get("fate") or {})
+    profile = fate_cfg.get("profile") or (payload.get("content") or {}).get("fateProfile")
+    return profile if isinstance(profile, dict) else {}
+
+
+@router.get("/api/fate/preview")
+def fate_preview(
+    screen: str = Query(default="A", description="A=八字四柱盘，B=同体系流运版式"),
+    mode: str = Query(default="", description="B 屏版式：fate-bazi-yun / fate-ziwei-yun / ziwei / fate-sign"),
+    name: str = Query(default=""),
+    gender: str = Query(default="male", description="male / female / 男 / 女"),
+    birth: str = Query(default="", description="阳历生日 YYYY-MM-DD"),
+    birth_time: str = Query(default="12:00", description="出生钟点 HH:MM，缺省按午时"),
+    year: Optional[int] = Query(default=None, description="要看流年的年份，默认明年"),
+    colors: int = Query(default=2, ge=2, le=4),
+    w: int = Query(default=400, ge=200, le=1200),
+    h: int = Query(default=300, ge=150, le=900),
+    mac: Optional[str] = Query(default=None, description="带 mac 时用后台已存的档案"),
+):
+    """命理屏出图（后台表单实时预览 / 语音侧核对）。不读别人的数据，只按传入档案算。"""
+    from . import fate as _fate
+
+    profile = {"name": name, "gender": gender, "birth": birth,
+               "birth_time": birth_time}
+    focus = year
+    if mac and not birth:
+        row = store.get_content_config(mac.strip().upper())
+        payload = (row or {}).get("config") or {}
+        profile = _fate_profile_of(payload) or profile
+        focus = focus or (payload.get("content") or {}).get("fateFocusYear")
+    if mac and not str((profile or {}).get("birth") or "").strip():
+        # 设备内容里没存过命理档案 → 用绑定账号的《基本档案》兜底
+        fallback = archive_fate_profile(mac)
+        if fallback:
+            profile = fallback
+
+    data = _fate.compute(profile, focus)
+    mac_clean = (mac or "").strip().upper()
+    screen_u = str(screen).upper()
+    b_mode = str(mode or "").strip().lower()
+    if screen_u == "B":
+        # B 屏默认与 A 屏「四柱八字」配套：八字流运（大运/流年/流月）；
+        # A 屏切到紫微斗数时前端传 mode=fate-ziwei-yun，出紫微流运（大限/流年/四化）。
+        if b_mode in ("fate-ziwei-yun", "ziwei-yun"):
+            img = _render_fate_ziwei_yun(data, w, h, colors, mac=mac_clean)
+        elif b_mode == "ziwei":
+            img = _render_fate_ziwei(data, w, h, colors)
+        elif b_mode in ("fate-bazi", "bazi"):
+            img = _render_fate_bazi(data, w, h, colors, mac=mac_clean)
+        elif b_mode == "fate-sign":
+            img = _render_fate_sign(data, w, h, colors, mac=mac_clean)
+        else:
+            img = _render_fate_bazi_yun(data, w, h, colors, mac=mac_clean)
+    elif screen_u == "SIGN":
+        img = _render_fate_sign(data, w, h, colors, mac=mac_clean)
+    elif screen_u == "ZIWEI":
+        img = _render_fate_ziwei(data, w, h, colors)
+    else:
+        img = _render_fate_bazi(data, w, h, colors, mac=mac or "")
+    return Response(content=image_to_png_bytes(img), media_type="image/png",
+                    headers={"X-Fate-Ok": "1" if data.get("ok") else "0",
+                             # header 只能是 latin-1，中文口径不能塞这里
+                             "X-Fate-Engine": "lunar-python+iztro-py"})
+
+
+@router.get("/api/fate/summary")
+def fate_summary(
+    mac: Optional[str] = Query(default=None),
+    year: Optional[int] = Query(default=None),
+    birth: str = Query(default=""),
+    birth_time: str = Query(default="12:00"),
+    gender: str = Query(default="male"),
+    name: str = Query(default=""),
+):
+    """给小悟对话用：一段已经排好盘、口径统一的白话摘要，模型照着念即可。"""
+    from . import fate as _fate
+
+    profile = {"name": name, "gender": gender, "birth": birth,
+               "birth_time": birth_time}
+    focus = year
+    if mac:
+        row = store.get_content_config(mac.strip().upper())
+        payload = (row or {}).get("config") or {}
+        stored = _fate_profile_of(payload)
+        if stored:
+            profile = stored
+            focus = focus or (payload.get("content") or {}).get("fateFocusYear")
+        if not str((profile or {}).get("birth") or "").strip():
+            fallback = archive_fate_profile(mac)
+            if fallback:
+                profile = fallback
+
+    data = _fate.compute(profile, focus)
+    return JSONResponse({
+        "ok": bool(data.get("ok")),
+        "text": _fate.summary_text(data),
+        "engine": data.get("engine", ""),
+        "disclaimer": data.get("disclaimer", ""),
+        "data": data if data.get("ok") else None,
+    })

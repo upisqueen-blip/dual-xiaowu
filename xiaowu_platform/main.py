@@ -20,6 +20,7 @@ from .settings import settings
 from .store import Store
 from .console_api import router as console_router
 from .render_api import router as render_router
+from .openmoji_api import router as openmoji_router
 
 store = Store(settings.database_path)
 # 开发者沙箱产物目录：与数据库同级的 data/sandbox/<app_id>/repo
@@ -41,6 +42,7 @@ app = FastAPI(title="XiaoWu S3 Open Platform", version="0.1.0", lifespan=lifespa
 app.include_router(console_router)
 app.include_router(render_router)
 app.include_router(connector_router)
+app.include_router(openmoji_router)
 
 
 def current_app(authorization: Annotated[str | None, Header()] = None,

@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 from .settings import settings
 from .store import Store, now_iso
 from . import finance as _finance
+from . import weread as _weread
 from . import render as _render
 
 store = Store(settings.database_path)
@@ -400,6 +401,14 @@ def get_dual_config(
     if not cfg:
         # 未配置 = 出厂状态，走系统场景默认（不写库，避免把默认值当成用户数据）。
         return {"config": _factory_system_config(mac), "updated_at": "factory-system-v1"}
+    # 微信读书 Key 是账号凭证：对外回显一律脱敏（渲染在服务端读原始值）
+    content = cfg.get("content")
+    if isinstance(content, dict) and content.get("wereadApiKey"):
+        key = str(content["wereadApiKey"])
+        cfg = dict(cfg)
+        content = dict(content)
+        content["wereadApiKey"] = _mask_weread_key(key)
+        cfg["content"] = content
     return cfg
 
 
@@ -1031,10 +1040,163 @@ def put_child(body: dict[str, Any], user_id: str = Depends(current_user)) -> dic
     return {"ok": True}
 
 
+# ——— 用户档案：按用途拆成三份独立档案 ———
+# 基本档案（传统文化排盘 / 基础信息）、家庭档案（成员，供家庭场景选人）、
+# 健康档案（养生保健 / 慢性病管理）。历史数据是扁平字段，读取时自动迁移。
+ARCHIVE_SECTIONS = ("basic", "family", "health")
+ARCHIVE_BASIC_FIELDS = ("name", "gender", "birth", "birth_time", "birth_place")
+ARCHIVE_HEALTH_FIELDS = ("blood_type", "height", "weight", "conditions", "allergies", "notes")
+# 家庭档案里孩子成员可额外登记学校 / 年级（学习场景推算与课程表用，旧孩子信息接口自动同步）
+ARCHIVE_FAMILY_FIELDS = ("relation", "name", "gender", "birth", "birth_time", "school", "grade", "notes")
+ARCHIVE_FAMILY_MAX = 12
+ARCHIVE_HEALTH_CORE = ("blood_type", "height", "weight", "conditions", "allergies")
+
+
+def _archive_text(value: Any, limit: int = 200) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()[:limit]
+
+
+def _normalize_family(raw_family: Any) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    if not isinstance(raw_family, list):
+        return out
+    for idx, item in enumerate(raw_family):
+        if not isinstance(item, dict):
+            continue
+        member = {k: _archive_text(item.get(k), 120) for k in ARCHIVE_FAMILY_FIELDS}
+        if not (member["name"] or member["relation"] or member["birth"]):
+            continue
+        member["id"] = _archive_text(item.get("id"), 40) or f"m{idx + 1}"
+        out.append(member)
+        if len(out) >= ARCHIVE_FAMILY_MAX:
+            break
+    return out
+
+
+def _normalize_archive(raw: Any) -> dict[str, Any]:
+    src = raw if isinstance(raw, dict) else {}
+    if any(k in src for k in ARCHIVE_SECTIONS):
+        basic_src = src.get("basic") if isinstance(src.get("basic"), dict) else {}
+        health_src = src.get("health") if isinstance(src.get("health"), dict) else {}
+        family = _normalize_family(src.get("family"))
+    else:
+        # 旧版扁平结构：称呼/生日/出生地归基本档案，体征/慢病/过敏归健康档案
+        basic_src = src
+        health_src = src
+        family = []
+    basic = {
+        k: _archive_text(basic_src.get(k), 120 if k == "birth_place" else 60)
+        for k in ARCHIVE_BASIC_FIELDS
+    }
+    health = {
+        k: _archive_text(health_src.get(k), 400 if k in ("conditions", "allergies", "notes") else 30)
+        for k in ARCHIVE_HEALTH_FIELDS
+    }
+    return {"basic": basic, "health": health, "family": family}
+
+
+def _archive_readiness(archive: dict[str, Any]) -> dict[str, Any]:
+    basic = archive.get("basic") or {}
+    health = archive.get("health") or {}
+    family = archive.get("family") or []
+    has_birth = bool(basic.get("birth"))
+    health_filled = [k for k in ARCHIVE_HEALTH_CORE if health.get(k)]
+    family_named = [m for m in family if m.get("name")]
+    return {
+        "basic": {
+            # 传统文化排盘最低要求：有阳历生日；称呼+性别都有才算完整
+            "ready": has_birth,
+            "complete": has_birth and bool(basic.get("name")) and bool(basic.get("gender")),
+        },
+        "family": {"ready": len(family_named) > 0, "count": len(family_named)},
+        "health": {
+            "ready": len(health_filled) > 0,
+            "complete": len(health_filled) >= 2,
+            "filled": len(health_filled),
+        },
+    }
+
+
+@router.get("/api/user/archive")
+def get_archive(user_id: str = Depends(current_user)) -> dict[str, Any]:
+    raw = store.get_user_profile(user_id, "archive") or {}
+    archive = _normalize_archive(raw)
+    if raw != archive:  # 旧扁平档案 / 缺字段：首次读取顺手落成新结构
+        store.set_user_profile(user_id, "archive", archive)
+    return {"archive": archive, "readiness": _archive_readiness(archive)}
+
+
+@router.put("/api/user/archive")
+def put_archive(body: dict[str, Any], user_id: str = Depends(current_user)) -> dict[str, Any]:
+    # 按档案分块保存：body 传 {basic:{...}} / {family:[...]} / {health:{...}} 时只覆盖
+    # 传入的那一块，其余档案保持原样；兼容旧版扁平 body（视为同时更新 basic + health）。
+    existing = _normalize_archive(store.get_user_profile(user_id, "archive") or {})
+    patch = body if isinstance(body, dict) else {}
+    if any(k in patch for k in ARCHIVE_SECTIONS):
+        merged = {
+            "basic": patch["basic"] if isinstance(patch.get("basic"), dict) else existing["basic"],
+            "health": patch["health"] if isinstance(patch.get("health"), dict) else existing["health"],
+            "family": patch["family"] if isinstance(patch.get("family"), list) else existing["family"],
+        }
+    else:
+        merged = {"basic": patch, "health": patch, "family": existing["family"]}
+    archive = _normalize_archive(merged)
+    store.set_user_profile(user_id, "archive", archive)
+    return {"ok": True, "archive": archive, "readiness": _archive_readiness(archive)}
+
+
 # ——— 系统配置（服务设置，如快递100）———
+# 前端按「条目」渲染（label/secret/masked/source），后端按扁平 KV 存储，
+# 这里做一次形状转换；读不到的项回退 .env，再没有就标未配置。
+_SERVICE_ITEMS = (
+    {
+        "key": "kuaidi100_key",
+        "env": "KUAIDI100_KEY",
+        "label": "快递100 KEY",
+        "secret": True,
+        "hint": "快递100 企业版「实时查询」接口的授权 Key，与下面的客户号成对使用。",
+        "placeholder": "如 AbCdEf123456",
+    },
+    {
+        "key": "kuaidi100_customer",
+        "env": "KUAIDI100_CUSTOMER",
+        "label": "快递100 客户号（customer）",
+        "secret": True,
+        "hint": "与 KEY 配套的 customer 编号，来自快递100 企业后台。",
+        "placeholder": "如 8A9B0C1D2E",
+    },
+)
+
+
+def _mask_secret(value: str) -> str:
+    v = (value or "").strip()
+    if not v:
+        return ""
+    if len(v) <= 6:
+        return "已配置（已隐藏）"
+    return f"{v[:3]}…{v[-3:]}"
+
+
 @router.get("/api/settings/service")
 def get_service() -> dict[str, Any]:
-    return store.get_service_config()
+    cfg = store.get_service_config() or {}
+    items: list[dict[str, Any]] = []
+    for spec in _SERVICE_ITEMS:
+        db_val = str(cfg.get(spec["key"]) or "").strip()
+        env_val = str(os.getenv(spec["env"]) or "").strip()
+        items.append({
+            "key": spec["key"],
+            "label": spec["label"],
+            "secret": spec["secret"],
+            "hint": spec["hint"],
+            "placeholder": spec["placeholder"],
+            "masked": _mask_secret(db_val or env_val),
+            "configured": bool(db_val or env_val),
+            "source": "db" if db_val else ("env" if env_val else "none"),
+        })
+    return {"items": items, "express_configured": all(i["configured"] for i in items)}
 
 
 class ServiceIn(BaseModel):
@@ -1045,7 +1207,10 @@ class ServiceIn(BaseModel):
 @router.post("/api/settings/service")
 def post_service(body: ServiceIn) -> dict[str, Any]:
     cfg = store.get_service_config()
-    cfg[body.key] = body.value
+    # 只接受白名单键，避免后台任意写 service_configs；空值等于回退 .env
+    if body.key not in {spec["key"] for spec in _SERVICE_ITEMS}:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "未知的配置项")
+    cfg[body.key] = str(body.value or "").strip()
     store.set_service_config(cfg)
     return {"ok": True}
 
@@ -1651,3 +1816,86 @@ def device_snapshot(mac: str = Query(...), screen: str = Query(default="a"),
     else:
         url = f"/api/preview?mac={mac}&persona=STOIC&colors={colors}&bpp=2"
     return {"ok": True, "url": url, "mac": mac, "screen": screen.lower()}
+
+
+# ——— 微信读书账号绑定（用户在官方页领取 wrk- Key，粘贴到控制台）———
+_WEREAD_KEY_URL = "https://weread.qq.com/r/weread-skills"
+
+
+def _mask_weread_key(key: str) -> str:
+    """Key 是账号凭证，任何对外回显一律脱敏。"""
+    return f"{key[:7]}****{key[-4:]}" if len(key) > 13 else "****"
+
+
+def _weread_bound(mac: str) -> tuple[str, str]:
+    """读取设备配置里的绑定状态，返回 (api_key, nickname)。"""
+    cfg = store.get_content_config(mac) or {}
+    content = cfg.get("content") or {}
+    key = str(content.get("wereadApiKey") or "").strip()
+    nickname = str(content.get("wereadUser") or "").strip()
+    return key, nickname
+
+
+@router.get("/api/device/{mac}/weread/status")
+def weread_status(
+    mac: str,
+    check: int = Query(0),  # check=1 时实时验证 Key 是否仍有效（过期检测）
+    user_id: str = Depends(current_user),
+) -> dict[str, Any]:
+    mac = mac.strip().upper()
+    if not can_manage_device(user_id, mac):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "设备未绑定到当前账号")
+    key, nickname = _weread_bound(mac)
+    if not key:
+        return {"bound": False, "keyUrl": _WEREAD_KEY_URL}
+    out: dict[str, Any] = {
+        "bound": True,
+        "nickname": nickname,
+        "masked": _mask_weread_key(key),
+        "keyUrl": _WEREAD_KEY_URL,
+    }
+    if check:
+        info = _weread.validate_key(key)
+        out["valid"] = bool(info.get("ok"))
+        if not info.get("ok"):
+            out["reason"] = info.get("reason") or "Key 无效或已过期"
+    return out
+
+
+@router.post("/api/device/{mac}/weread/bind")
+def weread_bind(
+    mac: str,
+    body: dict[str, Any],
+    user_id: str = Depends(current_user),
+) -> dict[str, Any]:
+    mac = mac.strip().upper()
+    if not can_manage_device(user_id, mac):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "设备未绑定到当前账号")
+    key = str((body or {}).get("apiKey") or "").strip()
+    info = _weread.validate_key(key)  # 实时验证，不落缓存
+    if not info.get("ok"):
+        return {"ok": False, "reason": info.get("reason") or "Key 验证未通过"}
+    existing = store.get_content_config(mac) or {}
+    content = existing.get("content") or {}
+    content["wereadApiKey"] = key
+    content["wereadUser"] = info.get("nickname") or ""
+    existing["content"] = content
+    store.save_content_config(mac, existing)
+    store.audit(user_id, "weread.bind", mac, {"nickname": info.get("nickname")})
+    return {"ok": True, "nickname": info.get("nickname") or "",
+            "masked": _mask_weread_key(key)}
+
+
+@router.delete("/api/device/{mac}/weread/bind")
+def weread_unbind(mac: str, user_id: str = Depends(current_user)) -> dict[str, Any]:
+    mac = mac.strip().upper()
+    if not can_manage_device(user_id, mac):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "设备未绑定到当前账号")
+    existing = store.get_content_config(mac) or {}
+    content = existing.get("content") or {}
+    removed = bool(content.pop("wereadApiKey", None))
+    content.pop("wereadUser", None)
+    existing["content"] = content
+    store.save_content_config(mac, existing)
+    store.audit(user_id, "weread.unbind", mac, {})
+    return {"ok": True, "removed": removed}

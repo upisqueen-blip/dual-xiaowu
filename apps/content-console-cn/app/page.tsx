@@ -77,6 +77,15 @@ const presetScenes: Record<string, Scene> = {
     a: { title: "工作信息", source: "后台模块组合", refresh: "每 10 分钟", mode: "office", modules: ["Token 余额", "今日调用", "本月费用", "服务状态", "每日资讯"] },
     b: { title: "办公展示", source: "后台相册/TF 卡", refresh: "每 30 分钟", mode: "album", modules: ["团队照片", "企业海报", "产品宣传", "二维码", "会议室状态"] },
   },
+  // 传统文化场景：按后台填的生日现算命盘。A 屏放「星座摘要 + 流年运势曲线」
+  // （四柱/大运/流年解读 + 事业/爱情/健康/家庭/学业五维评分与综合分），
+  // B 屏放四柱八字命盘主体（四柱/十神/大运/流年解读，四色屏加黄红强调）。
+  // 两屏读同一次 fate.compute()；细节追问交给语音（小悟对话）。
+  fate: {
+    name: "传统文化", eyebrow: "命理排盘", icon: "命", desc: "按生日排盘：A 屏星座摘要与流年运势曲线，B 屏四柱八字命盘",
+    a: { title: "流年运势", source: "出生信息（内容管理）", refresh: "每天", mode: "fate-sign", modules: ["星座属相", "四柱摘要", "流年解读", "运势曲线", "综合得分"] },
+    b: { title: "四柱八字", source: "出生信息（内容管理）", refresh: "每天", mode: "fate-bazi", modules: ["四柱干支", "十神藏干", "大运", "流年解读"] },
+  },
   custom: {
     name: "自由组合", eyebrow: "空白画布", icon: "自", desc: "自由编排的双屏画布：可搭建模块，也能直接编排已上线的应用",
     a: { title: "自由组合 A 屏", source: "用户配置", refresh: "自定义", mode: "custom", modules: ["待办", "天气", "便签"] },
@@ -86,6 +95,39 @@ const presetScenes: Record<string, Scene> = {
 
 // 预设场景为不可变基线；scenes 为「预设 + 用户自定义」合并后的可变映射（运行时由后端自定义场景覆盖/补充）。
 let scenes: Record<string, Scene> = { ...presetScenes };
+
+// 传统文化场景的 A/B 体系联动：两块屏必须用同一套解命方法，不能 A 四柱 + B 紫微。
+// A 选四柱八字 → B 用八字流运（大运/流年/流月）；
+// A 选紫微斗数 → B 用紫微流运（大限/流年/四化），也允许同体系的十二宫四色盘。
+const FATE_B_FOR_A: Record<string, string[]> = {
+  "fate-bazi": ["fate-bazi-yun", "fate-bazi", "fate-sign"],
+  "fate-ziwei": ["fate-ziwei-yun", "ziwei", "fate-sign"],
+  // A 摘要 + 曲线：B 默认放命盘主体，也可改八字流运
+  "fate-sign": ["fate-bazi", "fate-bazi-yun"],
+};
+const FATE_B_DEFAULT: Record<string, string> = {
+  "fate-bazi": "fate-bazi-yun",
+  "fate-ziwei": "fate-ziwei-yun",
+  "fate-sign": "fate-bazi",
+};
+const FATE_B_TITLES: Record<string, string> = {
+  "fate-bazi": "四柱八字",
+  "fate-bazi-yun": "八字流运",
+  "fate-ziwei-yun": "紫微流运",
+  ziwei: "紫微命盘",
+  "fate-sign": "星座摘要",
+};
+function fateAKey(aMode: string): string {
+  if (aMode === "fate-ziwei" || aMode === "ziwei") return "fate-ziwei";
+  if (aMode === "fate-sign") return "fate-sign";
+  return "fate-bazi";
+}
+function fateBCompatible(aMode: string, bMode: string): boolean {
+  return (FATE_B_FOR_A[fateAKey(aMode)] || FATE_B_FOR_A["fate-bazi"]).includes(bMode);
+}
+function fateBModeForA(aMode: string): string {
+  return FATE_B_DEFAULT[fateAKey(aMode)] || "fate-bazi-yun";
+}
 
 // 场景默认的 A/B 屏 mode，作为兜底避免两侧回落不一致。
 function defaultMode(k: SceneKey, kind: "a" | "b"): string {
@@ -106,6 +148,19 @@ function normalizeConfig(saved?: Partial<Record<string, { a?: Partial<ScreenConf
       b: { ...base.b, ...(s.b || {}), mode: s.b?.mode || base.b.mode },
     };
   });
+  // 传统文化：B 屏版式必须与 A 屏同体系；旧配置（A 四柱 + B 紫微十二宫）自动归一
+  if (out.fate && !fateBCompatible(out.fate.a.mode || "fate-sign", out.fate.b.mode || "")) {
+    const bMode = fateBModeForA(out.fate.a.mode || "fate-sign");
+    out.fate.b = { ...out.fate.b, mode: bMode, title: FATE_B_TITLES[bMode] || out.fate.b.title };
+  }
+  // 12-15 内容对调：旧配对 A=四柱八字 + B=星座摘要 → A=流年运势（摘要+曲线）、B=四柱八字命盘
+  if (out.fate && (out.fate.a.mode === "fate-bazi" || out.fate.a.mode === "bazi")
+      && out.fate.b.mode === "fate-sign") {
+    out.fate = {
+      a: { ...out.fate.a, mode: "fate-sign", title: "流年运势" },
+      b: { ...out.fate.b, mode: "fate-bazi", title: FATE_B_TITLES["fate-bazi"] },
+    };
+  }
   // 自定义场景：saved 中存在的键也保留（避免刷新后丢配置），缺省用当前 scenes 映射兜底
   (Object.keys(saved || {}) as string[]).forEach((k) => {
     if (out[k]) return;
@@ -163,6 +218,22 @@ export default function DualConsole() {
   // size = 4.2" / 5.83"；aColors/bColors = 2(黑白) / 3(黑白红) / 4(黑白红黄)。
   // 后台按各自色数出图，与固件编译期宏解耦——换屏只需改这里。
   const [screen, setScreen] = useState<ScreenSpec>({ size: "4.2", aColors: 3, bColors: 3 });
+  // 三份档案（基本 / 家庭 / 健康）放到顶层：场景中心、双屏配置、内容管理选到相关模式时，
+  // 先判断对应档案是否就绪，缺了就直接引导到「个人信息」展开对应卡片填写。
+  const [archive, setArchive] = useState<UserArchive>(EMPTY_ARCHIVE);
+  const [archiveFocus, setArchiveFocus] = useState<{ section: ArchiveSection; tick: number } | null>(null);
+  useEffect(() => {
+    if (!user) { setArchive(EMPTY_ARCHIVE); return; }
+    let alive = true;
+    api<{ archive?: unknown }>("/api/user/archive")
+      .then((r) => { if (alive) setArchive(normalizeClientArchive(r.archive)); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [user]);
+  function fixArchive(section: ArchiveSection) {
+    setArchiveFocus({ section, tick: Date.now() });
+    setNav("profile");
+  }
 
   const scene = scenes[sceneKey];
   const selectedDevice = devices.find((d) => d.mac === deviceMac) || devices[0];
@@ -333,7 +404,12 @@ export default function DualConsole() {
     setSceneKey(key);
     setScenePicked(true);
     localStorage.setItem("xiaowu_scene_picked", "1");
-    notify(`已切换到${scenes[key].name}场景，保存后同步到设备`);
+    const need = archiveSectionFor(key);
+    if (need && !archiveReady(archive, need)) {
+      notify(`已切到${scenes[key].name}场景：还需要先完善《${ARCHIVE_SECTION_LABEL[need]}》（${ARCHIVE_REQUIREMENT[need].need}）`);
+    } else {
+      notify(`已切换到${scenes[key].name}场景，保存后同步到设备`);
+    }
   }
 
   function markApplied() {
@@ -343,10 +419,23 @@ export default function DualConsole() {
   }
 
   function updateScreen(screen: "a" | "b", patch: Partial<ScreenConfig>) {
-    setConfig((all) => ({
-      ...all,
-      [sceneKey]: { ...all[sceneKey], [screen]: { ...all[sceneKey][screen], ...patch } },
-    }));
+    setConfig((all) => {
+      const cur = all[sceneKey];
+      const next: { a: ScreenConfig; b: ScreenConfig } = {
+        ...cur,
+        [screen]: { ...cur[screen], ...patch },
+      };
+      // 传统文化：A 屏切到另一套体系（或切到「流年运势」而 B 还是纯摘要）时，
+      // B 屏自动跟着切到配套版式
+      if (sceneKey === "fate" && screen === "a" && patch.mode && patch.mode !== cur.a.mode) {
+        if (!fateBCompatible(patch.mode, next.b.mode || "")
+            || (patch.mode === "fate-sign" && next.b.mode === "fate-sign")) {
+          const bMode = fateBModeForA(patch.mode);
+          next.b = { ...next.b, mode: bMode, title: FATE_B_TITLES[bMode] || next.b.title };
+        }
+      }
+      return { ...all, [sceneKey]: next };
+    });
   }
 
   function buildPayload() {
@@ -358,7 +447,12 @@ export default function DualConsole() {
       aColors: screen.aColors,
       bColors: screen.bColors,
     };
-    return { version: 1, sceneKey, config, content, screen: screenPayload, deviceMac: selectedDevice?.mac || "", savedAt: new Date().toISOString() };
+    // 传统文化：基本档案是最新来源；内容里的命理档案还没填生日时用基本档案补齐
+    const basicBirth = (archive.basic?.birth || "").trim();
+    const effectiveContent = sceneKey === "fate" && basicBirth && !(content.fateProfile || {}).birth
+      ? { ...content, fateProfile: fateProfileFromBasic(archive.basic) }
+      : content;
+    return { version: 1, sceneKey, config, content: effectiveContent, screen: screenPayload, deviceMac: selectedDevice?.mac || "", savedAt: new Date().toISOString() };
   }
   async function saveConfiguration() {
     const payload = buildPayload();
@@ -386,6 +480,13 @@ export default function DualConsole() {
   }
   async function applyToDevice() {
     if (!selectedDevice) { notify("请先在设备管理绑定并选择一台设备"); return; }
+    // 按当前场景 + A/B 屏模式判断所需档案；没填就不让下发，先把对应档案补上
+    const need = archiveSectionFor(sceneKey, [config[sceneKey]?.a?.mode, config[sceneKey]?.b?.mode]);
+    if (need && !archiveReady(archive, need)) {
+      notify(`当前「${scenes[sceneKey]?.name || sceneKey}」场景需要先完善《${ARCHIVE_SECTION_LABEL[need]}》（${ARCHIVE_REQUIREMENT[need].need}）`);
+      fixArchive(need);
+      return;
+    }
     const payload = buildPayload();
     localStorage.setItem("xiaowu_dual_config", JSON.stringify(payload));
     setSavedAt(new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }));
@@ -429,7 +530,7 @@ export default function DualConsole() {
   return (
     <div className="shell">
       <aside className="sidebar">
-        <div className="brand"><img className="brand-mark" src={`${BASE_PATH}/logo.png`} alt="森穹小悟"/><div><strong>森穹小悟</strong><span>DUAL DISPLAY</span></div></div>
+        <div className="brand"><img className="brand-mark xw-header-logo" src={`${BASE_PATH}/logo-header.png`} alt="小悟 AI"/></div>
         <div className="nav-label">工作台</div>
         <nav>
           {visibleNav.map((item) => <button key={item.key} className={nav === item.key ? "active" : ""} onClick={() => setNav(item.key)}><item.icon size={18}/>{item.label}{item.key === "devices" && devices.length > 0 ? <em>{devices.length}</em> : null}</button>)}
@@ -459,15 +560,15 @@ export default function DualConsole() {
         <div className="content">
           {loading ? <div className="loading"><LoaderCircle className="spin"/>正在连接 小悟AI…</div> : null}
           {!loading && nav === "dashboard" ? <Dashboard user={user} devices={devices} sceneKey={sceneKey} selectedDevice={selectedDevice} setNav={setNav} openAuth={() => setAuthOpen(true)} openPair={() => setPairOpen(true)} scenePicked={scenePicked} appliedAt={appliedAt} aRefresh={config[sceneKey]?.a?.refresh || ""} bRefresh={config[sceneKey]?.b?.refresh || ""} /> : null}
-          {!loading && nav === "scenes" ? <SceneCenter selected={sceneKey} choose={chooseScene} openConfig={() => setNav("screens")} onAssign={assignPublishedApp} hasDevice={!!selectedDevice} notify={notify} customSceneKeys={customSceneKeys} onCreate={createUserScene} onDelete={deleteUserScene} loggedIn={!!user} /> : null}
-          {!loading && nav === "screens" ? <ScreenEditor scene={scene} sceneKey={sceneKey} value={config[sceneKey]} update={updateScreen} save={saveConfiguration} savedAt={savedAt} content={content} apply={applyToDevice} hasDevice={!!selectedDevice} deviceMac={selectedDevice?.mac || ""} screen={screen} setScreen={setScreen} /> : null}
-          {!loading && nav === "content" ? <ContentStudio content={content} setContent={setContent} save={saveConfiguration} savedAt={savedAt} notify={notify} apply={applyToDevice} hasDevice={!!selectedDevice} deviceMac={selectedDevice?.mac || ""} screen={screen} sceneKey={sceneKey} aMode={config[sceneKey].a.mode || defaultMode(sceneKey, "a")} bMode={config[sceneKey].b.mode || defaultMode(sceneKey, "b")} user={user} device={selectedDevice} /> : null}
+          {!loading && nav === "scenes" ? <SceneCenter selected={sceneKey} choose={chooseScene} openConfig={() => setNav("screens")} onAssign={assignPublishedApp} hasDevice={!!selectedDevice} notify={notify} customSceneKeys={customSceneKeys} onCreate={createUserScene} onDelete={deleteUserScene} loggedIn={!!user} archive={archive} onFixArchive={fixArchive} /> : null}
+          {!loading && nav === "screens" ? <ScreenEditor scene={scene} sceneKey={sceneKey} value={config[sceneKey]} update={updateScreen} save={saveConfiguration} savedAt={savedAt} content={content} apply={applyToDevice} hasDevice={!!selectedDevice} deviceMac={selectedDevice?.mac || ""} screen={screen} setScreen={setScreen} archive={archive} onFixArchive={fixArchive} /> : null}
+          {!loading && nav === "content" ? <ContentStudio content={content} setContent={setContent} save={saveConfiguration} savedAt={savedAt} notify={notify} apply={applyToDevice} hasDevice={!!selectedDevice} deviceMac={selectedDevice?.mac || ""} screen={screen} sceneKey={sceneKey} aMode={config[sceneKey].a.mode || defaultMode(sceneKey, "a")} bMode={config[sceneKey].b.mode || defaultMode(sceneKey, "b")} user={user} device={selectedDevice} archive={archive} onFixArchive={fixArchive} /> : null}
           {!loading && nav === "apps" ? <PublishedApps onAssign={assignPublishedApp} hasDevice={!!selectedDevice} notify={notify} /> : null}
           {!loading && nav === "guide" ? <ConfigGuide onStep={handleGuideStep} /> : null}
           {!loading && nav === "financeStocks" ? <FinanceWatchlist user={user} notify={notify} device={selectedDevice} /> : null}
           {!loading && nav === "devices" ? <DeviceManager devices={devices} user={user} refresh={loadDevices} openAuth={() => setAuthOpen(true)} openPair={() => setPairOpen(true)} notify={notify} choose={(mac) => { setDeviceMac(mac); setNav("screens"); }} /> : null}
           {!loading && nav === "members" ? <MembersPanel device={selectedDevice} user={user} notify={notify} /> : null}
-          {!loading && nav === "profile" ? <ProfilePanel user={user} notify={notify} content={content} setContent={setContent} save={saveConfiguration} apply={applyToDevice} hasDevice={!!selectedDevice} /> : null}
+          {!loading && nav === "profile" ? <ProfilePanel user={user} notify={notify} content={content} setContent={setContent} save={saveConfiguration} apply={applyToDevice} hasDevice={!!selectedDevice} archive={archive} setArchive={setArchive} focus={archiveFocus} /> : null}
           {!loading && nav === "connectors" ? <ConnectorsPanel user={user} notify={notify} /> : null}
           {!loading && nav === "settings" ? <ServiceConfigPanel user={user} notify={notify} /> : null}
         </div>
@@ -936,12 +1037,13 @@ function FinancePortfolio({ notify, device }: { notify: (m: string) => void; dev
   </>;
 }
 
-function SceneCenter({ selected, choose, openConfig, onAssign, hasDevice, notify, customSceneKeys, onCreate, onDelete, loggedIn }: {
+function SceneCenter({ selected, choose, openConfig, onAssign, hasDevice, notify, customSceneKeys, onCreate, onDelete, loggedIn, archive, onFixArchive }: {
   selected: SceneKey; choose: (k: SceneKey) => void; openConfig: () => void;
   onAssign: (s: "a" | "b", app: { app_id: string; name: string; preview_url: string }) => Promise<void>;
   hasDevice: boolean; notify: (m: string) => void; customSceneKeys: string[];
   onCreate: (data: { name: string; eyebrow?: string; desc?: string; icon?: string }) => Promise<void>;
   onDelete: (key: string) => Promise<void>; loggedIn: boolean;
+  archive: UserArchive; onFixArchive: (s: ArchiveSection) => void;
 }) {
   const [apps, setApps] = useState<{ app_id: string; name: string; description: string; scene: string; preview_url: string }[]>([]);
   const [appErr, setAppErr] = useState("");
@@ -954,6 +1056,7 @@ function SceneCenter({ selected, choose, openConfig, onAssign, hasDevice, notify
       .catch((e) => setAppErr((e as Error).message));
   }, []);
   const current = scenes[selected];
+  const needSection = archiveSectionFor(selected);
   const isCustom = customSceneKeys.includes(selected);
   // 用户自定义场景与预设「自由组合」(custom) 画布都展示全部已上线应用，供手动编排；
   // 其余预设场景则按应用提交时归属的 scene 标签过滤。
@@ -965,6 +1068,7 @@ function SceneCenter({ selected, choose, openConfig, onAssign, hasDevice, notify
   };
   return <>
     <div className="page-intro"><div><span className="kicker">SCENE LIBRARY</span><h2>先选生活，再配屏幕</h2><p>每个场景都是一套可修改的双屏起点，切换不会删除你的自定义内容。已上线的应用可按场景归类并配置到 A/B 屏。</p></div></div>
+    <ArchiveNeedBanner section={needSection} archive={archive} onFix={onFixArchive} />
     <div className="scene-grid">
       {(Object.entries(scenes) as [SceneKey, Scene][]).map(([key, item]) => (
         <div key={key} className={`scene-cell ${selected === key ? "selected" : ""}`}>
@@ -1170,15 +1274,16 @@ function ConfigGuide({ onStep }: { onStep: (i: number) => void }) {
   );
 }
 
-function ScreenEditor({ scene, sceneKey, value, update, save, savedAt, content, apply, hasDevice, deviceMac, screen, setScreen }: { scene: Scene; sceneKey: SceneKey; value: { a: ScreenConfig; b: ScreenConfig }; update: (s: "a"|"b", p: Partial<ScreenConfig>) => void; save: () => void; savedAt: string; content: ContentState; apply: () => void; hasDevice: boolean; deviceMac: string; screen: ScreenSpec; setScreen: (s: ScreenSpec) => void }) {
+function ScreenEditor({ scene, sceneKey, value, update, save, savedAt, content, apply, hasDevice, deviceMac, screen, setScreen, archive, onFixArchive }: { scene: Scene; sceneKey: SceneKey; value: { a: ScreenConfig; b: ScreenConfig }; update: (s: "a"|"b", p: Partial<ScreenConfig>) => void; save: () => void; savedAt: string; content: ContentState; apply: () => void; hasDevice: boolean; deviceMac: string; screen: ScreenSpec; setScreen: (s: ScreenSpec) => void; archive: UserArchive; onFixArchive: (s: ArchiveSection) => void }) {
   const { weatherPreview, weatherLoading, weatherError } = useDualWeatherPreview(sceneKey === "family" && value.a.mode === "family-weather", deviceMac, content.weatherCity);
   return <>
     <div className="page-intro row"><div><span className="kicker">{scene.name.toUpperCase()} SCENE</span><h2>{scene.name}场景 · 双屏配置</h2><p>A 屏负责快速文字信息，B 屏负责彩色结构与图像。</p></div><div className="save-state"><ShieldCheck size={17}/>{savedAt ? `模式保存于 ${savedAt}` : "配置尚未保存"}</div></div>
     <ScreenSettings value={screen} onChange={setScreen} sceneKey={sceneKey} aMode={value.a.mode || defaultMode(sceneKey, "a")} bMode={value.b.mode || defaultMode(sceneKey, "b")} deviceMac={deviceMac} />
+    <ArchiveNeedBanner section={archiveSectionFor(sceneKey, [value.a.mode || defaultMode(sceneKey, "a"), value.b.mode || defaultMode(sceneKey, "b")])} archive={archive} onFix={onFixArchive} />
     <div className="editor-grid">
-      <ScreenForm kind="a" sceneKey={sceneKey} value={value.a} onChange={(p) => update("a", p)}/>
+      <ScreenForm kind="a" sceneKey={sceneKey} value={value.a} onChange={(p) => update("a", p)} archive={archive} onFixArchive={onFixArchive}/>
       <ScreenPreview kind="a" sceneKey={sceneKey} scene={scene.name} config={value.a} content={content} screen={screen} deviceMac={deviceMac} weatherPreview={weatherPreview} weatherLoading={weatherLoading} weatherError={weatherError}/>
-      <ScreenForm kind="b" sceneKey={sceneKey} value={value.b} onChange={(p) => update("b", p)}/>
+      <ScreenForm kind="b" sceneKey={sceneKey} value={value.b} onChange={(p) => update("b", p)} archive={archive} onFixArchive={onFixArchive} aMode={value.a.mode || defaultMode(sceneKey, "a")}/>
       <ScreenPreview kind="b" sceneKey={sceneKey} scene={scene.name} config={value.b} content={content} screen={screen} deviceMac={deviceMac}/>
     </div>
     {scene.name === "学习" ? <DualPreview content={content} screen={screen} sceneKey={sceneKey} aMode={value.a.mode || "notes"} /> : sceneKey === "family" ? <DualPreview content={content} screen={screen} sceneKey={sceneKey} aMode={value.a.mode || "family"} bMode={value.b.mode || "family"} weatherPreview={weatherPreview} weatherLoading={weatherLoading} weatherError={weatherError} /> : null}
@@ -1279,7 +1384,7 @@ const SCENE_MODES: Record<SceneKey, { a: { key: string; label: string }[]; b: { 
     b: [{ key: "family", label: "家庭共享看板（总览含日程）" }, { key: "calendar", label: "家庭日程（日历视图）" }, { key: "album", label: "相册" }],
   },
   study: {
-    a: [{ key: "notes", label: "老师便签" }, { key: "homework", label: "每日作业" }, { key: "reading", label: "阅读任务" }, { key: "album", label: "相册" }],
+    a: [{ key: "notes", label: "老师便签" }, { key: "homework", label: "每日作业" }, { key: "reading", label: "阅读任务" }, { key: "weread", label: "微信读书" }, { key: "album", label: "相册" }],
     b: [{ key: "course", label: "课程表" }, { key: "album", label: "相册" }],
   },
   finance: {
@@ -1309,6 +1414,21 @@ const SCENE_MODES: Record<SceneKey, { a: { key: string; label: string }[]; b: { 
   custom: {
     a: [{ key: "notes", label: "便签" }, { key: "homework", label: "待办" }, { key: "reading", label: "阅读" }, { key: "album", label: "相册" }, { key: "pomodoro", label: "专注番茄" }, { key: "published-app", label: "已上线应用" }],
     b: [{ key: "course", label: "课程表" }, { key: "calendar", label: "日历" }, { key: "album", label: "相册" }, { key: "pomodoro", label: "今日专注统计" }, { key: "published-app", label: "已上线应用" }],
+  },
+  // 传统文化：两块屏读同一份出生信息、同一套命理体系 —— A 排盘、B 流运
+  fate: {
+    a: [
+      { key: "fate-sign", label: "流年运势（星座摘要 + 五维运势曲线）" },
+      { key: "fate-bazi", label: "四柱八字（十神 + 大运 + 流年）" },
+      { key: "fate-ziwei", label: "紫微斗数十二宫" },
+    ],
+    b: [
+      { key: "fate-bazi", label: "四柱八字命盘（十神 + 大运 + 流年解读）" },
+      { key: "fate-bazi-yun", label: "八字流运（大运 + 流年 + 流月）" },
+      { key: "fate-ziwei-yun", label: "紫微流运（大限 + 流年 + 四化）" },
+      { key: "ziwei", label: "紫微斗数十二宫（四色）" },
+      { key: "fate-sign", label: "星座摘要（纯摘要）" },
+    ],
   },
 };
 
@@ -1346,7 +1466,7 @@ function PomodoroConfig({ value, onChange }: { value?: PomodoroPreset; onChange:
   </div>;
 }
 
-function ScreenForm({ kind, sceneKey, value, onChange }: { kind: "a"|"b"; sceneKey: SceneKey; value: ScreenConfig; onChange: (p: Partial<ScreenConfig>) => void }) {
+function ScreenForm({ kind, sceneKey, value, onChange, archive, onFixArchive, aMode }: { kind: "a"|"b"; sceneKey: SceneKey; value: ScreenConfig; onChange: (p: Partial<ScreenConfig>) => void; archive: UserArchive; onFixArchive?: (s: ArchiveSection) => void; aMode?: string }) {
   const [pubApps, setPubApps] = useState<{ app_id: string; name: string; description: string; scene: string; preview_url: string }[]>([]);
   const [pubErr, setPubErr] = useState("");
   useEffect(() => {
@@ -1355,10 +1475,15 @@ function ScreenForm({ kind, sceneKey, value, onChange }: { kind: "a"|"b"; sceneK
       .then((r) => setPubApps(r.apps || []))
       .catch((e) => setPubErr((e as Error).message));
   }, [value.mode]);
-  const baseModes = (SCENE_MODES[sceneKey] || SCENE_MODES.custom)[kind] || [];
+  const allModes = (SCENE_MODES[sceneKey] || SCENE_MODES.custom)[kind] || [];
+  // 传统文化：B 屏只能选与 A 屏同一命理体系的版式（八字流运 / 紫微流运），不给出会串体系的选项
+  const baseModes = sceneKey === "fate" && kind === "b"
+    ? allModes.filter((m) => fateBCompatible(aMode || "fate-bazi", m.key))
+    : allModes;
   const modes = value.mode === "published-app" && !baseModes.some((m) => m.key === "published-app")
     ? [...baseModes, { key: "published-app", label: "已上线应用" }]
     : baseModes;
+  const activeMode = modes.some((m) => m.key === value.mode) ? value.mode : (modes[0]?.key || value.mode);
   const familySource = (mode: string) => kind === "b"
     ? mode === "album" ? "后台相册（内容管理）" : "后台家庭日程（内容管理）"
     : ({ family: "家庭内容管理（天气、快递缴费、待办、日程、采购、纪念日）", "family-weather": "和风天气 API（设备城市）", "family-express-bills": "家庭内容管理（快递与缴费）", "family-todos": "家庭内容管理（待办与便签）", "family-shopping": "家庭内容管理（采购清单）", "family-anniversary": "家庭内容管理（纪念日）", notes: "后台便签", album: "后台相册（内容管理）" } as Record<string, string>)[mode] || "家庭内容管理";
@@ -1386,7 +1511,8 @@ function ScreenForm({ kind, sceneKey, value, onChange }: { kind: "a"|"b"; sceneK
   return <div className={`screen-form ${kind}`}>
     <div className="screen-form-head"><div><span>{kind.toUpperCase()} 屏</span><h3>{kind === "a" ? "FPC1 · 色彩可选" : "FPC2 · 色彩可选"}</h3></div><span className="screen-status"><i/>已启用</span></div>
     <label>屏幕内容名称<input value={value.title} onChange={(e) => onChange({ title: e.target.value })}/></label>
-    <label>{kind.toUpperCase()} 屏模式<select value={value.mode || modes[0].key} onChange={(e) => { const src = autoSource(e.target.value); onChange({ mode: e.target.value, ...(src ? { source: src } : {}) }); }}>{modes.map((m) => <option key={m.key} value={m.key}>{m.label}</option>)}</select></label>
+    <label>{kind.toUpperCase()} 屏模式<select value={activeMode} onChange={(e) => { const src = autoSource(e.target.value); onChange({ mode: e.target.value, ...(src ? { source: src } : {}) }); }}>{modes.map((m) => <option key={m.key} value={m.key}>{m.label}</option>)}</select></label>
+    <ArchiveNeedBanner compact section={archiveSectionFor(sceneKey, [activeMode])} archive={archive} onFix={onFixArchive} />
     {value.mode === "published-app" ? (
       <div className="pub-app-pick">
         <label>ISV 应用
@@ -1475,6 +1601,23 @@ function ScreenPreview({ kind, sceneKey, scene, config, content, screen, deviceM
       `v=${colors}-${encodeURIComponent(familyMode)}`,
     ].filter(Boolean).join("&");
     body = <div className="kline-full"><img className="kline-full-img" alt={kind === "a" ? "A 屏家庭今日总览" : "B 屏家庭周历"} src={`${BASE_PATH}/api/preview?${liveParams}`} /></div>;
+  } else if (sceneKey === "fate") {
+    // 传统文化：与设备同一套 render.py 出图（A 排盘 / B 同体系流运），不再用静态占位
+    const persona = kind === "a" ? "DUAL_A" : "DUAL_B";
+    const colors = kind === "b" ? screen.bColors : screen.aColors;
+    const mode = config.mode || (kind === "a" ? "fate-bazi" : "fate-bazi-yun");
+    const liveParams = [
+      `persona=${persona}`,
+      "w=400",
+      "h=300",
+      `colors=${colors}`,
+      `forceColors=${colors}`,
+      "sceneKey=fate",
+      `${kind === "a" ? "aMode" : "bMode"}=${encodeURIComponent(mode)}`,
+      deviceMac ? `mac=${encodeURIComponent(deviceMac)}` : "",
+      `v=${colors}-${encodeURIComponent(mode)}`,
+    ].filter(Boolean).join("&");
+    body = <div className="kline-full"><img className="kline-full-img" alt={kind === "a" ? "A 屏命理排盘" : "B 屏命理流运"} src={`${BASE_PATH}/api/preview?${liveParams}`} /></div>;
   } else if (config.mode === "pomodoro") {
     // 番茄钟按设备真实会话出图，前端不复刻版式——这样预览和屏上永远一致。
     const persona = kind === "a" ? "DUAL_A" : "DUAL_B";
@@ -1622,6 +1765,65 @@ function BarsPreview({ photo }: { photo?: boolean }) { return photo ? <div class
 
 function ScreenSummary({ kind, config }: { kind: "a"|"b"; config: ScreenConfig }) { return <div className={`screen-summary ${kind}`}><div className="summary-head"><span>{kind.toUpperCase()} 屏</span><div><b>{config.title}</b><small>{kind === "a" ? "FPC1 · 色彩可选" : "FPC2 · 色彩可选"}</small></div><i>已启用</i></div><div className="summary-body">{config.modules.slice(0,4).map(m=><span key={m}><Check size={13}/>{m}</span>)}</div><div className="summary-foot"><span><RefreshCw size={13}/>{config.refresh}</span><span><Cloud size={13}/>{config.source}</span></div></div>; }
 
+type WereadStatus = { bound: boolean; nickname?: string; masked?: string; keyUrl?: string; valid?: boolean; reason?: string };
+function WereadBindCard({ mac, notify }: { mac: string; notify: (m: string) => void }) {
+  const [st, setSt] = useState<WereadStatus | null>(null);
+  const [key, setKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const load = useCallback(async (m: string, check = 0) => {
+    if (!m) return;
+    try { setSt(await api<WereadStatus>(`/api/device/${encodeURIComponent(m)}/weread/status?check=${check}`)); }
+    catch (e) { notify((e as Error).message); }
+  }, [notify]);
+  useEffect(() => { setKey(""); void load(mac); }, [mac, load]);
+  async function bind() {
+    if (!key.trim().startsWith("wrk-")) { notify("Key 应以 wrk- 开头，请回微信读书页面复制"); return; }
+    setBusy(true);
+    try {
+      const r = await api<{ ok: boolean; nickname?: string; reason?: string }>(`/api/device/${encodeURIComponent(mac)}/weread/bind`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ apiKey: key.trim() }),
+      });
+      if (r.ok) { setKey(""); notify(`微信读书已绑定：${r.nickname || "账号"}`); }
+      else notify(r.reason || "绑定失败");
+      await load(mac);
+    } catch (e) { notify((e as Error).message); } finally { setBusy(false); }
+  }
+  async function unbind() {
+    if (!st?.bound) return;
+    if (!confirm(`确认解除 ${st.nickname || "微信读书账号"} 与本设备的绑定？`)) return;
+    try { await api(`/api/device/${encodeURIComponent(mac)}/weread/bind`, { method: "DELETE" }); notify("已解绑"); await load(mac); }
+    catch (e) { notify((e as Error).message); }
+  }
+  return (
+    <div className="member-card weread-bind-card">
+      <h3><BookOpen size={16} /> 微信读书账号绑定</h3>
+      <p>绑定后，设备 A 屏可选「微信读书」卡片，显示这个账号的书架进度、本周时长与热门划线。绑定步骤：点击「去领取」→ 用你的微信登录微信读书 → 复制 wrk- 开头的 API Key → 粘贴到下面。</p>
+      {st?.bound ? (
+        <div className="weread-state">
+          <span className="status-pill on"><i />已绑定{st.nickname ? `：${st.nickname}` : ""}</span>
+          <small>{st.masked}</small>
+          <div className="row-actions">
+            <button onClick={() => void load(mac, 1)}>验证有效期</button>
+            <button className="danger" onClick={() => void unbind()}>解绑</button>
+          </div>
+          {st.valid === false ? <p className="tt-hint warn">{st.reason}（Key 过期后设备卡片会显示旧数据，重新领取并绑定即可恢复）</p> : null}
+          {st.valid === true ? <p className="tt-hint">Key 有效。阅读数据每小时自动刷新到屏幕。</p> : null}
+        </div>
+      ) : (
+        <div className="inline-form col">
+          <div className="row">
+            <a className="button soft" href={st?.keyUrl || "https://weread.qq.com/r/weread-skills"} target="_blank" rel="noreferrer">去领取 API Key ↗</a>
+            <small>需微信登录，数据仅你可见</small>
+          </div>
+          <input className="cs-input" placeholder="粘贴 wrk- 开头的 API Key" value={key} onChange={(e) => setKey(e.target.value)} autoComplete="off" />
+          <button className="button primary" disabled={busy || !key.trim()} onClick={() => void bind()}>{busy ? <LoaderCircle className="spin" size={16} /> : <Check size={16} />}验证并绑定</button>
+        </div>
+      )}
+      <p className="tt-hint">说明：此绑定只同步阅读数据（书架/进度/划线），不含书籍正文；Key 属于你的账号凭证，请勿分享给他人。</p>
+    </div>
+  );
+}
+
 function DeviceManager({ devices, user, refresh, openAuth, openPair, notify, choose }: { devices: Device[]; user: User|null; refresh:()=>Promise<void>; openAuth:()=>void; openPair:()=>void; notify:(m:string)=>void; choose:(m:string)=>void }) {
   async function unbind(device: Device) { if (!confirm(`确认解绑 ${device.nickname || device.mac}？`)) return; try { await api(`/api/user/devices/${encodeURIComponent(device.mac)}`, { method: "DELETE" }); await refresh(); notify("设备已解绑"); } catch (e) { notify((e as Error).message); } }
   if (!user) return <EmptyState icon={<ShieldCheck/>} title="登录后管理你的设备" text="这里复用 小悟AI 的账号、设备绑定和所有权体系。" action="登录账号" onAction={openAuth}/>;
@@ -1632,6 +1834,7 @@ function DeviceManager({ devices, user, refresh, openAuth, openPair, notify, cho
   return <><div className="page-intro row"><div><span className="kicker">DEVICE FLEET</span><h2>设备与绑定</h2><p>{adminView ? "平台管理员视角：展示全平台设备，可直接配置任意设备的内容。" : "绑定关系与原 小悟AI 后台共享，不会创建重复设备。"}</p></div><button className="button primary" onClick={openPair}><Plus size={16}/>绑定设备</button></div>
     {devices.length === 0 ? <EmptyState icon={<Cpu/>} title="还没有绑定设备" text="输入设备屏幕上的配对码，或使用设备 MAC 地址绑定。" action="绑定第一台设备" onAction={openPair}/> : <div className="device-table"><div className="table-head"><span>设备</span><span>连接状态</span><span>{adminView ? "归属账号" : "角色"}</span><span>最后活动</span><span/></div>{devices.map(d=><div className={"device-row" + (d.mac === selectedMac ? " active" : "")} key={d.mac} onClick={()=>setSelectedMac(d.mac)}><div className="device-name"><i><Cpu size={19}/></i><span><b>{d.nickname || "双屏墨水屏"}</b><small>{d.mac}</small></span></div><span className={`status-pill ${d.is_online?"on":""}`}><i/>{d.is_online?"在线":"离线"}</span><span>{adminView ? (d.owner || "未绑定") : (d.role === "owner" ? "所有者" : "共享成员")}</span><span>{d.last_seen || "暂无记录"}</span><div className="row-actions" onClick={(e)=>e.stopPropagation()}><button onClick={()=>choose(d.mac)}>配置</button>{adminView ? null : <button className="danger" aria-label="解绑" onClick={()=>void unbind(d)}><Trash2 size={15}/></button>}</div></div>)}    </div>}
     {selectedMac ? <DeviceTfCard mac={selectedMac} /> : null}
+    {!adminView && selectedMac ? <WereadBindCard mac={selectedMac} notify={notify}/> : null}
   </>;
 }
 
@@ -1813,6 +2016,103 @@ type ChildProfile = {
   name?: string; birth?: string; gender?: string; school?: string; grade_override?: string;
   grade?: { grade_text?: string; stage?: string; age?: number; note?: string };
 };
+// 档案拆三份：基本（排盘/基础信息）、家庭（成员）、健康（养生/慢病），各自独立保存
+type ArchiveSection = "basic" | "family" | "health";
+type ArchiveBasic = {
+  name?: string; gender?: string; birth?: string; birth_time?: string; birth_place?: string;
+};
+type ArchiveHealth = {
+  blood_type?: string; height?: string; weight?: string; conditions?: string; allergies?: string; notes?: string;
+};
+type ArchiveFamilyMember = {
+  id?: string; relation?: string; name?: string; gender?: string; birth?: string; birth_time?: string;
+  school?: string; grade?: string; notes?: string;
+};
+type UserArchive = { basic: ArchiveBasic; health: ArchiveHealth; family: ArchiveFamilyMember[] };
+const EMPTY_ARCHIVE: UserArchive = { basic: {}, health: {}, family: [] };
+const ARCHIVE_SECTION_LABEL: Record<ArchiveSection, string> = { basic: "基本档案", family: "家庭档案", health: "健康档案" };
+const ARCHIVE_REQUIREMENT: Record<ArchiveSection, { need: string; hint: string }> = {
+  basic: { need: "出生年月日", hint: "传统文化排盘（四柱八字 / 紫微斗数）要先在《基本档案》填阳历生日；出生钟点选填，不填按午时排。" },
+  family: { need: "至少一位家庭成员", hint: "家庭场景先要在《家庭档案》登记家庭成员（本人、爱人、儿子、女儿、父母等）；孩子成员还可填学校和年级，学习场景的年级推算与课程表直接用这里的资料。" },
+  health: { need: "身高体重 / 血型 / 慢病 / 过敏史任意一项", hint: "养生保健场景先要在《健康档案》填一项健康信息（身高体重、血型、慢性病或过敏史）。" },
+};
+// 关系：孩子可直接选「儿子 / 女儿」（旧数据里的 child 保留兼容）
+const ARCHIVE_RELATIONS: { key: string; label: string; legacy?: boolean }[] = [
+  { key: "self", label: "本人" }, { key: "spouse", label: "爱人" },
+  { key: "son", label: "儿子" }, { key: "daughter", label: "女儿" },
+  { key: "father", label: "父亲" }, { key: "mother", label: "母亲" },
+  { key: "sibling", label: "兄弟姐妹" }, { key: "grandparent", label: "祖辈" },
+  { key: "child", label: "孩子", legacy: true }, { key: "other", label: "其他" },
+];
+function relationLabel(key?: string): string {
+  return ARCHIVE_RELATIONS.find((o) => o.key === key)?.label || key || "成员";
+}
+function relationOptions(current?: string) {
+  return ARCHIVE_RELATIONS.filter((r) => !r.legacy || r.key === current);
+}
+function isChildRelation(relation?: string): boolean {
+  return relation === "son" || relation === "daughter" || relation === "child";
+}
+function normalizeClientArchive(raw: unknown): UserArchive {
+  const src = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const basic = (src.basic && typeof src.basic === "object" ? src.basic : {}) as ArchiveBasic;
+  const health = (src.health && typeof src.health === "object" ? src.health : {}) as ArchiveHealth;
+  const family = Array.isArray(src.family)
+    ? (src.family as ArchiveFamilyMember[]).map((m, i) => ({ ...m, id: m.id || `m-${i}-${Date.now()}` }))
+    : [];
+  return { basic: { ...basic }, health: { ...health }, family };
+}
+// 场景 / 模式 → 需要哪份档案：传统文化→基本，家庭→家庭，养生→健康
+function archiveSectionFor(sceneKey: string, modes: Array<string | undefined> = []): ArchiveSection | null {
+  const list = modes.filter(Boolean) as string[];
+  if (sceneKey === "fate" || list.some((m) => m === "fate-bazi" || m === "fate-ziwei" || m === "fate-sign" || m === "ziwei")) return "basic";
+  if (sceneKey === "family" || list.some((m) => m.startsWith("family"))) return "family";
+  if (sceneKey === "health" || list.some((m) => m === "health" || m.startsWith("health-"))) return "health";
+  return null;
+}
+function archiveReady(archive: UserArchive | undefined, section: ArchiveSection): boolean {
+  if (!archive) return false;
+  if (section === "basic") return !!String(archive.basic?.birth || "").trim();
+  if (section === "family") return (archive.family || []).some((m) => !!(m.name || "").trim());
+  const h = (archive.health || {}) as Record<string, string | undefined>;
+  return ["blood_type", "height", "weight", "conditions", "allergies"].some((k) => !!(h[k] || "").trim());
+}
+function fateProfileFromBasic(basic: ArchiveBasic): FateProfile {
+  return {
+    name: basic.name || "",
+    gender: basic.gender === "female" ? "female" : "male",
+    birth: basic.birth || "",
+    birth_time: basic.birth_time || "12:00",
+  };
+}
+
+// 星座分界日（按月取「该月起始日」，未命中则回退到上一个星座）
+const CONSTELLATION_BOUNDS: Array<[number, number, string]> = [
+  [1, 20, "水瓶"], [2, 19, "双鱼"], [3, 21, "白羊"], [4, 20, "金牛"],
+  [5, 21, "双子"], [6, 22, "巨蟹"], [7, 23, "狮子"], [8, 23, "处女"],
+  [9, 23, "天秤"], [10, 24, "天蝎"], [11, 23, "射手"], [12, 22, "摩羯"],
+];
+
+function constellationOf(birth: string): string {
+  if (!birth) return "";
+  const d = new Date(birth + "T00:00:00");
+  if (isNaN(d.getTime())) return "";
+  const m = d.getMonth() + 1;
+  const day = d.getDate();
+  const hit = CONSTELLATION_BOUNDS.find(([mm, dd]) => mm === m && day >= dd);
+  if (hit) return hit[2];
+  return CONSTELLATION_BOUNDS[m - 2 < 0 ? 11 : m - 2][2];
+}
+
+function ageOf(birth: string): number {
+  if (!birth) return 0;
+  const b = new Date(birth + "T00:00:00");
+  if (isNaN(b.getTime())) return 0;
+  const now = new Date();
+  let age = now.getFullYear() - b.getFullYear();
+  if (now.getMonth() < b.getMonth() || (now.getMonth() === b.getMonth() && now.getDate() < b.getDate())) age--;
+  return age;
+}
 
 // 依据出生日期推算中国学制年级（9 月 1 日为入学年龄 cutoff，6 周岁入小学一年级）
 function computeChildStage(birth: string): { age: number; grade_text: string; stage: string } {
@@ -1833,13 +2133,12 @@ function computeChildStage(birth: string): { age: number; grade_text: string; st
   return { age, grade_text: "已高中毕业", stage: "毕业" };
 }
 
-function ProfilePanel({ user, notify, content, setContent, save, apply, hasDevice }: { user: User | null; notify: (m: string) => void; content: ContentState; setContent: React.Dispatch<React.SetStateAction<ContentState>>; save: () => void; apply: () => void; hasDevice: boolean }) {
+// 大模型配置：原来挂在「个人信息」下，属于服务级密钥，移到「系统配置」与快递100 等并列
+function LLMConfigCard({ user, notify }: { user: User | null; notify: (m: string) => void }) {
   const [llm, setLlm] = useState<LLMConfig>({});
   const [apiKey, setApiKey] = useState("");
   const [imgApiKey, setImgApiKey] = useState("");
   const [llmBusy, setLlmBusy] = useState(false);
-  const [child, setChild] = useState<ChildProfile>({});
-  const [childBusy, setChildBusy] = useState(false);
 
   async function load() {
     if (!user) return;
@@ -1847,14 +2146,8 @@ function ProfilePanel({ user, notify, content, setContent, save, apply, hasDevic
       const p = await api<{ llm_config?: LLMConfig }>("/api/user/profile");
       setLlm(p.llm_config || {});
     } catch (e) { notify((e as Error).message); }
-    try {
-      const c = await api<{ child: ChildProfile | null }>("/api/user/child");
-      setChild(c.child || {});
-    } catch (e) { notify((e as Error).message); }
   }
-  useEffect(() => { if (user) { void load(); } else { setLlm({}); setChild({}); } }, [user]);
-
-  const derived = computeChildStage(child.birth || "");
+  useEffect(() => { if (user) { void load(); } else { setLlm({}); } }, [user]);
 
   async function saveLlm() {
     setLlmBusy(true);
@@ -1877,119 +2170,371 @@ function ProfilePanel({ user, notify, content, setContent, save, apply, hasDevic
     } catch (e) { notify((e as Error).message); } finally { setLlmBusy(false); }
   }
 
-  async function saveChild() {
-    setChildBusy(true);
-    try {
-      await api("/api/user/child", {
-        method: "PUT", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: child.name || "", birth: child.birth || "", gender: child.gender || "",
-          school: child.school || "", grade_override: child.grade_override || "",
-        }),
+  return <div className="member-card">
+    <h3>大模型配置 <span>语音对话 / 作业图片识别共用</span></h3>
+    <p className="tt-hint">按账号保存，设备与小程序的对话、作业识别都读这份配置。Key 只写不读，留空表示保持原值。</p>
+    <label className="mini">接入方式</label>
+    <select className="cs-input" value={llm.llm_access_mode || "preset"} onChange={(e) => setLlm({ ...llm, llm_access_mode: e.target.value })}>
+      <option value="platform">平台额度（免费，无需 Key）</option>
+      <option value="preset">自带 Key（预设厂商）</option>
+      <option value="custom_openai">自定义 OpenAI 兼容端点</option>
+    </select>
+    {llm.llm_access_mode !== "platform" ? <>
+      <label className="mini">文本模型厂商</label>
+      <select className="cs-input" value={llm.provider || "deepseek"} onChange={(e) => setLlm({ ...llm, provider: e.target.value })}>
+        <option value="deepseek">DeepSeek</option>
+        <option value="aliyun">阿里云通义</option>
+        <option value="moonshot">Kimi（月之暗面）</option>
+        <option value="siliconflow">硅基流动 SiliconFlow</option>
+        <option value="openai">OpenAI</option>
+      </select>
+      <label className="mini">文本模型</label>
+      <input className="cs-input" placeholder={llm.provider === "siliconflow" ? "如 deepseek-ai/DeepSeek-V3.2" : "如 deepseek-chat"} value={llm.model || ""} onChange={(e) => setLlm({ ...llm, model: e.target.value })} />
+      {llm.llm_access_mode === "custom_openai" ? <>
+        <label className="mini">自定义端点 base_url</label>
+        <input className="cs-input" placeholder="https://..." value={llm.base_url || ""} onChange={(e) => setLlm({ ...llm, base_url: e.target.value })} />
+      </> : null}
+      <label className="mini">API Key {llm.llm_api_key_set ? "（已保存，留空保持不变）" : ""}</label>
+      <input className="cs-input" type="password" placeholder={llm.llm_api_key_set ? "已保存，重新输入可覆盖" : "sk-..."} value={apiKey} onChange={(e) => setApiKey(e.target.value)} />
+    </> : null}
+    <label className="mini">视觉模型厂商（作业图片识别 OCR 使用）</label>
+    <div className="row">
+      <select className="cs-input" value={llm.image_provider || "aliyun"} onChange={(e) => setLlm({ ...llm, image_provider: e.target.value })}>
+        <option value="aliyun">阿里云通义</option>
+        <option value="siliconflow">硅基流动 SiliconFlow</option>
+        <option value="openai">OpenAI</option>
+      </select>
+      <input className="cs-input" placeholder={llm.image_provider === "siliconflow" ? "如 Qwen/Qwen2.5-VL-32B-Instruct" : "如 qwen-vl-max"} value={llm.image_model || ""} onChange={(e) => setLlm({ ...llm, image_model: e.target.value })} />
+    </div>
+    {llm.llm_access_mode !== "platform" ? <>
+      <label className="mini">视觉 API Key {llm.image_api_key_set ? "（已保存，留空保持不变）" : ""}</label>
+      <input className="cs-input" type="password" placeholder={llm.image_api_key_set ? "已保存，重新输入可覆盖" : "sk-..."} value={imgApiKey} onChange={(e) => setImgApiKey(e.target.value)} />
+    </> : null}
+    <button className="button primary" disabled={llmBusy} onClick={() => void saveLlm()}>{llmBusy ? <LoaderCircle className="spin" size={16} /> : <Save size={16} />}保存大模型配置</button>
+  </div>;
+}
+
+// 模式选到需要档案的场景/屏幕模式时，先判断对应档案是否就绪；缺什么就引导去填什么
+function ArchiveNeedBanner({ section, archive, onFix, compact }: { section: ArchiveSection | null; archive: UserArchive; onFix?: (s: ArchiveSection) => void; compact?: boolean }) {
+  if (!section || archiveReady(archive, section)) return null;
+  const req = ARCHIVE_REQUIREMENT[section];
+  return <div className={`archive-need${compact ? " compact" : ""}`}>
+    <span className="an-icon"><Sparkles size={15} /></span>
+    <div><b>还需要《{ARCHIVE_SECTION_LABEL[section]}》：{req.need}</b><small>{req.hint}</small></div>
+    {onFix ? <button type="button" className="button primary" onClick={() => onFix(section)}>去填写{ARCHIVE_SECTION_LABEL[section]}</button> : null}
+  </div>;
+}
+
+// 单份档案卡片：点标题折叠 / 展开，收起时只显示摘要，展开后才露出表单与保存按钮
+function ArchiveCard({ id, glyph, title, subtitle, status, open, onToggle, summary, children, footer }: {
+  id: ArchiveSection; glyph: string; title: string; subtitle: string;
+  status: { tone: "ok" | "warn" | "empty"; label: string };
+  open: boolean; onToggle: () => void; summary: React.ReactNode;
+  children: React.ReactNode; footer?: React.ReactNode;
+}) {
+  return <section id={`archive-${id}`} className={`member-card archive-card ${id}${open ? " open" : ""}`}>
+    <button type="button" className="archive-head" aria-expanded={open} onClick={onToggle}>
+      <span className="archive-icon">{glyph}</span>
+      <span className="archive-title"><b>{title}</b><small>{subtitle}</small></span>
+      <span className={`archive-status ${status.tone}`}>{status.label}</span>
+      <ChevronDown className={`archive-caret${open ? " open" : ""}`} size={18} />
+    </button>
+    <div className="archive-summary" style={{ display: open ? "none" : undefined }}>{summary}</div>
+    <div className="archive-body" style={{ display: open ? undefined : "none" }}>{children}</div>
+    {footer ? <div className="archive-footer" style={{ display: open ? undefined : "none" }}>{footer}</div> : null}
+  </section>;
+}
+
+function ProfilePanel({ user, notify, content, setContent, save, apply, hasDevice, archive, setArchive, focus }: {
+  user: User | null; notify: (m: string) => void; content: ContentState; setContent: React.Dispatch<React.SetStateAction<ContentState>>;
+  save: () => void; apply: () => void; hasDevice: boolean;
+  archive: UserArchive; setArchive: React.Dispatch<React.SetStateAction<UserArchive>>;
+  focus?: { section: ArchiveSection; tick: number } | null;
+}) {
+  const [loadedChild, setLoadedChild] = useState<ChildProfile>({});
+  const [archiveBusy, setArchiveBusy] = useState<ArchiveSection | "">("");
+  const [open, setOpen] = useState<Record<ArchiveSection, boolean>>({ basic: true, family: true, health: false });
+  const [newMember, setNewMember] = useState<{ relation: string; name: string }>({ relation: "son", name: "" });
+
+  // 家庭档案已并入原「孩子信息」：旧孩子资料没在家庭档案里时，带成一位儿子/女儿成员，保存家庭档案即同步
+  useEffect(() => {
+    if (!user) { setLoadedChild({}); return; }
+    api<{ child: ChildProfile | null }>("/api/user/child")
+      .then((c) => {
+        const cur = c.child || {};
+        setLoadedChild(cur);
+        if (!cur.name && !cur.birth && !cur.school && !cur.grade_override) return;
+        setArchive((prev) => {
+          const fam = prev.family || [];
+          const exists = fam.some((m) => isChildRelation(m.relation) || (!!cur.name && (m.name || "").trim() === cur.name.trim()));
+          if (exists) return prev;
+          const gender = cur.gender === "女" || cur.gender === "female" ? "female" : cur.gender === "男" || cur.gender === "male" ? "male" : "";
+          const seededMember: ArchiveFamilyMember = {
+            id: `child-${Date.now().toString(36)}`,
+            relation: gender === "female" ? "daughter" : "son", name: cur.name || "", gender,
+            birth: cur.birth || "", birth_time: "", school: cur.school || "", grade: cur.grade_override || "", notes: "",
+          };
+          return { ...prev, family: [...fam, seededMember] };
+        });
+      })
+      .catch((e) => notify((e as Error).message));
+  }, [user]);  // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 旧数据里命理档案已填过生日、新基本档案还空着：带出来让用户直接保存成基本档案
+  useEffect(() => {
+    const fp = content.fateProfile || {};
+    if (!user || !fp.birth || archive.basic?.birth) return;
+    const seeded: Partial<ArchiveBasic> = fateProfileFromBasic(fp);
+    setArchive((prev) => {
+      if (prev.basic?.birth) return prev;
+      const nextBasic: ArchiveBasic = { ...prev.basic };
+      (Object.keys(seeded) as Array<keyof ArchiveBasic>).forEach((k) => {
+        const v = seeded[k];
+        if (!nextBasic[k] && v) nextBasic[k] = v;
       });
-      notify("孩子信息已保存");
-    } catch (e) { notify((e as Error).message); } finally { setChildBusy(false); }
+      return { ...prev, basic: nextBasic };
+    });
+  }, [user, content.fateProfile, archive.basic?.birth]);  // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 旧的家庭成员只存在家庭日程里：家庭档案还空着时先带出来，点一下保存就成正式档案
+  useEffect(() => {
+    if (!user || (archive.family || []).length > 0) return;
+    const names = Array.from(new Set((content.familyMembers || []).map((m) => (m.name || "").trim()).filter(Boolean)));
+    if (!names.length) return;
+    const seed: ArchiveFamilyMember[] = names.map((name, i) => {
+      const admin = content.familyMembers.find((m) => m.name === name)?.role === "admin";
+      return { id: `seed-${i}-${Date.now()}`, relation: admin && i === 0 ? "self" : "other", name, gender: "", birth: "", notes: "" };
+    });
+    setArchive((prev) => (prev.family?.length ? prev : { ...prev, family: seed }));
+  }, [user, content.familyMembers, archive.family?.length]);  // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 从场景/模式页点「去填写」跳过来：自动展开对应档案卡片并滚动到位
+  useEffect(() => {
+    if (!focus) return;
+    setOpen((prev) => ({ ...prev, [focus.section]: true }));
+    const timer = window.setTimeout(() => {
+      document.getElementById(`archive-${focus.section}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, [focus?.tick]);  // eslint-disable-line react-hooks/exhaustive-deps
+
+  function expandSection(section: ArchiveSection) {
+    setOpen((prev) => ({ ...prev, [section]: true }));
+    window.setTimeout(() => document.getElementById(`archive-${section}`)?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
   }
 
-  if (!user) return <EmptyState icon={<UserCog />} title="登录后查看个人信息" text="在这里配置大模型 Key 与孩子资料，供作业图片识别（OCR）等功能使用。" action="请先登录" onAction={() => notify("请从右上角登录")} />;
+  const basic = archive.basic || {};
+  const health = archive.health || {};
+  const family = archive.family || [];
+  const basicAge = ageOf(basic.birth || "");
+  const basicSign = constellationOf(basic.birth || "");
+  const bmi = (() => {
+    const hh = parseFloat(health.height || "");
+    const ww = parseFloat(health.weight || "");
+    if (!hh || !ww) return "";
+    const v = ww / Math.pow(hh / 100, 2);
+    return isFinite(v) ? v.toFixed(1) : "";
+  })();
+
+  const setBasic = (patch: Partial<ArchiveBasic>) => setArchive((prev) => ({ ...prev, basic: { ...prev.basic, ...patch } }));
+  const setHealth = (patch: Partial<ArchiveHealth>) => setArchive((prev) => ({ ...prev, health: { ...prev.health, ...patch } }));
+  const setFamily = (list: ArchiveFamilyMember[]) => setArchive((prev) => ({ ...prev, family: list }));
+  const updateMember = (index: number, patch: Partial<ArchiveFamilyMember>) =>
+    setFamily(family.map((m, i) => (i === index ? { ...m, ...patch } : m)));
+
+  function addMember() {
+    const name = newMember.name.trim();
+    if (!name) { notify("请先填写成员称呼或姓名"); return; }
+    if (family.some((m) => (m.name || "").trim() === name)) { notify("家庭档案里已有同名成员"); return; }
+    if (family.length >= 12) { notify("家庭档案最多登记 12 位成员"); return; }
+    setFamily([...family, {
+      id: `m-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      relation: newMember.relation, name, gender: "", birth: "", birth_time: "", school: "", grade: "", notes: "",
+    }]);
+    setNewMember({ relation: newMember.relation, name: "" });
+    notify("成员已加入，记得点「保存家庭档案」");
+  }
+
+  // 按档案分块保存：只 PUT 当前这一份，其余两份由后端保持原样
+  async function saveSection(section: ArchiveSection) {
+    setArchiveBusy(section);
+    try {
+      const body = section === "basic" ? { basic: archive.basic } : section === "health" ? { health: archive.health } : { family: archive.family };
+      const r = await api<{ archive?: UserArchive }>("/api/user/archive", {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+      if (r.archive) setArchive(normalizeClientArchive(r.archive));
+      if (section === "basic") {
+        // 内容里的命理档案还空着时顺手带入，选「传统文化」即可直接排盘
+        if ((basic.birth || "").trim()) {
+          setContent((prev) => ((prev.fateProfile || {}).birth ? prev : { ...prev, fateProfile: fateProfileFromBasic(basic) }));
+        }
+        notify("基本档案已保存");
+      } else if (section === "health") {
+        notify("健康档案已保存");
+      } else {
+        // 家庭档案 = 原家庭档案 + 孩子信息：把孩子的姓名/生日/学校/年级同步进学习场景的 /api/user/child
+        const childMembers = family.filter((m) => isChildRelation(m.relation) || (m.school || "").trim() || (m.grade || "").trim());
+        const primary = childMembers.find((m) => (m.school || "").trim() || (m.grade || "").trim() || (m.birth || "").trim()) || childMembers[0];
+        const hadChild = !!(loadedChild.name || loadedChild.birth || loadedChild.school || loadedChild.grade_override);
+        if (primary || hadChild) {
+          const childPayload = {
+            name: primary?.name || "", birth: primary?.birth || "",
+            gender: primary?.gender === "female" ? "女" : primary?.gender === "male" ? "男" : "",
+            school: primary?.school || "", grade_override: primary?.grade || "",
+          };
+          try {
+            await api("/api/user/child", {
+              method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(childPayload),
+            });
+            setLoadedChild(childPayload);
+          } catch (e) { notify(`家庭档案已保存，但孩子资料同步失败：${(e as Error).message}`); }
+        }
+        // 家庭档案保存后把成员名单同步进家庭日程（保留原有设备管理员标记）
+        const names = Array.from(new Set(family.map((m) => (m.name || "").trim()).filter(Boolean)));
+        if (names.length) {
+          setContent((prev) => {
+            const kept = prev.familyMembers.filter((m) => names.includes(m.name));
+            const added: FamilyMember[] = names
+              .filter((n) => !prev.familyMembers.some((m) => m.name === n))
+              .map((name) => ({ name, role: "member" }));
+            const merged: FamilyMember[] = [...kept, ...added];
+            if (merged.length && !merged.some((m) => m.role === "admin")) merged[0] = { ...merged[0], role: "admin" };
+            return { ...prev, familyMembers: merged };
+          });
+          notify(primary ? "家庭档案已保存，孩子学校和年级已同步到学习场景；成员名单同步到家庭日程（保存双屏模式后生效）" : "家庭档案已保存，成员名单已同步到家庭日程（保存双屏模式后生效）");
+        } else {
+          notify("家庭档案已保存");
+        }
+      }
+    } catch (e) { notify((e as Error).message); } finally { setArchiveBusy(""); }
+  }
+
+  if (!user) return <EmptyState icon={<UserCog />} title="登录后查看个人信息" text="登录后可维护基本档案、家庭档案（含孩子的学校和年级）与健康档案：选传统文化、家庭、养生等场景时会按需读取对应档案。" action="请先登录" onAction={() => notify("请从右上角登录")} />;
+
+  const basicReady = archiveReady(archive, "basic");
+  const familyReady = archiveReady(archive, "family");
+  const healthReady = archiveReady(archive, "health");
+  const basicStatus = !basicReady
+    ? { tone: "empty" as const, label: "未填写" }
+    : (basic.name && basic.gender) ? { tone: "ok" as const, label: "已完善" } : { tone: "warn" as const, label: "已就绪" };
+  const familyStatus = familyReady ? { tone: "ok" as const, label: `已登记 ${family.length} 位` } : { tone: "empty" as const, label: "未填写" };
+  const healthStatus = healthReady ? { tone: "ok" as const, label: "已填写" } : { tone: "empty" as const, label: "未填写" };
+  const healthSummaryParts = [
+    health.blood_type ? `${health.blood_type} 型` : "",
+    health.height ? `${health.height} cm` : "",
+    health.weight ? `${health.weight} kg` : "",
+    bmi ? `BMI ${bmi}` : "",
+    health.conditions ? `慢病：${health.conditions}` : "",
+  ].filter(Boolean);
 
   return <>
-    <div className="page-intro"><span className="kicker">PROFILE</span><h2>个人中心</h2><p>管理账号与孩子资料，也维护家庭成员和设备所在城市，供家庭共享日程、天气看板使用。</p></div>
-    <div className="profile-grid">
-      <div className="member-card">
-        <h3>大模型配置</h3>
-        <label className="mini">接入方式</label>
-        <select className="cs-input" value={llm.llm_access_mode || "preset"} onChange={(e) => setLlm({ ...llm, llm_access_mode: e.target.value })}>
-          <option value="platform">平台额度（免费，无需 Key）</option>
-          <option value="preset">自带 Key（预设厂商）</option>
-          <option value="custom_openai">自定义 OpenAI 兼容端点</option>
-        </select>
-        {llm.llm_access_mode !== "platform" ? <>
-          <label className="mini">文本模型厂商</label>
-          <select className="cs-input" value={llm.provider || "deepseek"} onChange={(e) => setLlm({ ...llm, provider: e.target.value })}>
-            <option value="deepseek">DeepSeek</option>
-            <option value="aliyun">阿里云通义</option>
-            <option value="moonshot">Kimi（月之暗面）</option>
-            <option value="siliconflow">硅基流动 SiliconFlow</option>
-            <option value="openai">OpenAI</option>
-          </select>
-          <label className="mini">文本模型</label>
-          <input className="cs-input" placeholder={llm.provider === "siliconflow" ? "如 deepseek-ai/DeepSeek-V3.2" : "如 deepseek-chat"} value={llm.model || ""} onChange={(e) => setLlm({ ...llm, model: e.target.value })} />
-          {llm.llm_access_mode === "custom_openai" ? <>
-            <label className="mini">自定义端点 base_url</label>
-            <input className="cs-input" placeholder="https://..." value={llm.base_url || ""} onChange={(e) => setLlm({ ...llm, base_url: e.target.value })} />
-          </> : null}
-          <label className="mini">API Key {llm.llm_api_key_set ? "（已保存，留空保持不变）" : ""}</label>
-          <input className="cs-input" type="password" placeholder={llm.llm_api_key_set ? "已保存，重新输入可覆盖" : "sk-..."} value={apiKey} onChange={(e) => setApiKey(e.target.value)} />
-        </> : null}
-        <label className="mini">视觉模型厂商（作业图片识别 OCR 使用）</label>
-        <div className="row">
-          <select className="cs-input" value={llm.image_provider || "aliyun"} onChange={(e) => setLlm({ ...llm, image_provider: e.target.value })}>
-            <option value="aliyun">阿里云通义</option>
-            <option value="siliconflow">硅基流动 SiliconFlow</option>
-            <option value="openai">OpenAI</option>
-          </select>
-          <input className="cs-input" placeholder={llm.image_provider === "siliconflow" ? "如 Qwen/Qwen2.5-VL-32B-Instruct" : "如 qwen-vl-max"} value={llm.image_model || ""} onChange={(e) => setLlm({ ...llm, image_model: e.target.value })} />
-        </div>
-        {llm.llm_access_mode !== "platform" ? <>
-          <label className="mini">视觉 API Key {llm.image_api_key_set ? "（已保存，留空保持不变）" : ""}</label>
-          <input className="cs-input" type="password" placeholder={llm.image_api_key_set ? "已保存，重新输入可覆盖" : "sk-..."} value={imgApiKey} onChange={(e) => setImgApiKey(e.target.value)} />
-        </> : null}
-        <button className="button primary" disabled={llmBusy} onClick={() => void saveLlm()}>{llmBusy ? <LoaderCircle className="spin" size={16} /> : <Save size={16} />}保存大模型配置</button>
-      </div>
+    <div className="page-intro"><span className="kicker">PROFILE</span><h2>个人信息 · 档案管理</h2><p>档案按用途拆成三份：<b>基本档案</b>（传统文化排盘与基础信息）、<b>家庭档案</b>（家庭成员，孩子的学校 / 年级也登记在这里）、<b>健康档案</b>（养生保健与慢性病管理）。选择模式时会先检查对应档案，缺哪份就提示先补哪份；每份档案都是可折叠卡片，单独保存。</p></div>
 
-      <div className="member-card">
-        <h3>孩子信息</h3>
-        <label className="mini">姓名</label>
-        <input className="cs-input" placeholder="孩子昵称 / 姓名" value={child.name || ""} onChange={(e) => setChild({ ...child, name: e.target.value })} />
-        <label className="mini">出生日期</label>
-        <input className="cs-input" type="date" value={child.birth || ""} onChange={(e) => setChild({ ...child, birth: e.target.value })} />
-        <label className="mini">性别</label>
-        <select className="cs-input" value={child.gender || ""} onChange={(e) => setChild({ ...child, gender: e.target.value })}>
-          <option value="">不填</option>
-          <option value="男">男</option>
-          <option value="女">女</option>
-        </select>
-        <label className="mini">学校（选填）</label>
-        <input className="cs-input" placeholder="如 某某实验小学" value={child.school || ""} onChange={(e) => setChild({ ...child, school: e.target.value })} />
-        <label className="mini">年级覆盖（选填，留空则按出生日期自动推算）</label>
-        <input className="cs-input" placeholder="如 小学三年级" value={child.grade_override || ""} onChange={(e) => setChild({ ...child, grade_override: e.target.value })} />
-        <div className="grade-badge">
-          <span className="kicker">当前推算</span>
-          <b>{child.grade_override ? child.grade_override : derived.grade_text}</b>
-          <small>{derived.age ? `${derived.age} 岁 · ${derived.stage}` : (child.birth ? "" : "填写出生日期后自动推算")}</small>
+    <div className="archive-mode-map">
+      {([
+        { key: "fate", label: "传统文化场景", section: "basic" as ArchiveSection, ok: basicReady, note: "基本档案 · 出生年月日" },
+        { key: "family", label: "家庭场景", section: "family" as ArchiveSection, ok: familyReady, note: "家庭档案 · 家庭成员" },
+        { key: "health", label: "养生场景", section: "health" as ArchiveSection, ok: healthReady, note: "健康档案 · 健康信息" },
+      ]).map((it) => (
+        <button key={it.key} type="button" className={`archive-mode ${it.ok ? "ok" : "warn"}`} onClick={() => expandSection(it.section)}>
+          <span className="am-dot" />
+          <span><b>{it.label}</b><small>{it.note} · {it.ok ? "已就绪" : "待补充"}</small></span>
+          <span className="am-go">{it.ok ? "查看" : "去填写"} <ChevronDown size={13} /></span>
+        </button>
+      ))}
+    </div>
+
+    <div className="archive-grid">
+      <ArchiveCard id="basic" glyph="基" title="基本档案" subtitle="传统文化排盘 · 基础信息提示" status={basicStatus}
+        open={open.basic} onToggle={() => setOpen({ ...open, basic: !open.basic })}
+        summary={<>{basicReady ? `${basic.name || "本人"} · ${basic.gender === "female" ? "女" : basic.gender === "male" ? "男" : "性别未填"} · ${basic.birth}${basicAge ? `（${basicAge} 岁${basicSign ? ` · ${basicSign}座` : ""}）` : ""}` : "还没填出生年月日 — 选「传统文化」场景前要先补上。"}</>}
+        footer={<><span className="archive-note">{basicReady ? "保存后同步到账号，换设备登录也能用。" : "先填阳历生日，保存后即可选「传统文化」。"}</span><button type="button" className="button primary" disabled={!!archiveBusy} onClick={() => void saveSection("basic")}>{archiveBusy === "basic" ? <LoaderCircle className="spin" size={16} /> : <Save size={16} />}保存基本档案</button></>}>
+        <p className="tt-hint">用于传统文化（四柱八字 / 紫微斗数）排盘与基础信息提示：阳历生日 + 出生钟点决定四柱，钟点不填按午时排；出生地目前仅作记录，不做真太阳时校正。</p>
+        <div className="archive-grid-fields">
+          <label className="mini">称呼<input className="cs-input" placeholder="如：小悟爸爸" maxLength={16} value={basic.name || ""} onChange={(e) => setBasic({ name: e.target.value })} /></label>
+          <label className="mini">性别<select className="cs-input" value={basic.gender || ""} onChange={(e) => setBasic({ gender: e.target.value })}><option value="">不填</option><option value="male">男</option><option value="female">女</option></select></label>
+          <label className="mini">阳历生日<input className="cs-input" type="date" value={basic.birth || ""} onChange={(e) => setBasic({ birth: e.target.value })} /></label>
+          <label className="mini">出生钟点<input className="cs-input" type="time" value={basic.birth_time || ""} onChange={(e) => setBasic({ birth_time: e.target.value })} /></label>
+          <label className="mini">出生地（选填）<input className="cs-input" placeholder="如：浙江杭州" value={basic.birth_place || ""} onChange={(e) => setBasic({ birth_place: e.target.value })} /></label>
         </div>
-        <button className="button primary" disabled={childBusy} onClick={() => void saveChild()}>{childBusy ? <LoaderCircle className="spin" size={16} /> : <Save size={16} />}保存孩子信息</button>
-      </div>
+        <div className="grade-badge">
+          <span className="kicker">推算</span>
+          <b>{basicAge ? `${basicAge} 岁` : "—"}{basicSign ? ` · ${basicSign}座` : ""}</b>
+          <small>{basic.birth ? "排盘按阳历生日 + 出生钟点计算；保存基本档案后，内容管理里的命理档案会自动带入这份出生信息" : "填写阳历生日后可推算年龄与星座，并用于传统文化排盘"}</small>
+        </div>
+      </ArchiveCard>
+
+      <ArchiveCard id="family" glyph="家" title="家庭档案" subtitle="家庭成员 · 孩子学校年级 · 家庭场景选人" status={familyStatus}
+        open={open.family} onToggle={() => setOpen({ ...open, family: !open.family })}
+        summary={<>{familyReady ? `家庭成员 ${family.length} 位：${family.map((m) => `${relationLabel(m.relation)}${m.name ? ` ${m.name}` : ""}${isChildRelation(m.relation) && (m.school || m.grade) ? `（${[m.school, m.grade].filter(Boolean).join(" ")}）` : ""}`).join("、")}` : "还没有家庭成员 — 选「家庭」场景前要先补上。"}</>}
+        footer={<><span className="archive-note">{familyReady ? "保存后成员名单同步到「家庭与设备位置 / 家庭日程」；孩子的学校、年级同步到学习场景。" : "至少添加一位成员后保存。"}</span><button type="button" className="button primary" disabled={!!archiveBusy} onClick={() => void saveSection("family")}>{archiveBusy === "family" ? <LoaderCircle className="spin" size={16} /> : <Save size={16} />}保存家庭档案</button></>}>
+        <p className="tt-hint">把家里人登记在这里：本人、爱人、儿子、女儿、父亲、母亲……家庭场景的家庭提醒 / 家庭日程按这里的成员来选；孩子选「儿子 / 女儿」后可填学校和年级，学习场景的年级推算与课程表直接用这里的资料。设备管理员角色仍在下方「家庭与设备位置」设置。</p>
+        {family.length === 0 ? <div className="tt-empty" style={{ marginTop: 8 }}>还没有家庭成员，先在下面添加一位。</div> : null}
+        {family.map((m, idx) => {
+          const kid = isChildRelation(m.relation);
+          const kidDerived = kid && m.birth ? computeChildStage(m.birth) : null;
+          return (
+          <div className="archive-member" key={m.id || idx}>
+            <div className="archive-member-head">
+              <span className="rel-tag">{relationLabel(m.relation)}</span>
+              <b>{m.name || "未填写称呼"}</b>
+              {m.birth ? <small style={{ color: "var(--muted)", fontSize: 10 }}>{ageOf(m.birth) ? `${ageOf(m.birth)} 岁` : ""}</small> : null}
+              {kidDerived ? <small style={{ color: "var(--muted)", fontSize: 10 }}>{m.grade || kidDerived.grade_text}</small> : null}
+              <button type="button" aria-label={`移除${m.name || "成员"}`} onClick={() => setFamily(family.filter((_, i) => i !== idx))}><Trash2 size={14} /></button>
+            </div>
+            <div className="archive-grid-fields">
+              <label className="mini">关系<select className="cs-input" value={m.relation || "other"} onChange={(e) => updateMember(idx, { relation: e.target.value })}>{relationOptions(m.relation).map((r) => <option key={r.key} value={r.key}>{r.label}</option>)}</select></label>
+              <label className="mini">称呼 / 姓名<input className="cs-input" maxLength={16} placeholder="如：糖糖 / 妈妈" value={m.name || ""} onChange={(e) => updateMember(idx, { name: e.target.value })} /></label>
+              <label className="mini">性别<select className="cs-input" value={m.gender || ""} onChange={(e) => updateMember(idx, { gender: e.target.value })}><option value="">不填</option><option value="male">男</option><option value="female">女</option></select></label>
+              <label className="mini">阳历生日<input className="cs-input" type="date" value={m.birth || ""} onChange={(e) => updateMember(idx, { birth: e.target.value })} /></label>
+              {kid ? <>
+                <label className="mini">学校（选填）<input className="cs-input" maxLength={40} placeholder="如：某某实验小学" value={m.school || ""} onChange={(e) => updateMember(idx, { school: e.target.value })} /></label>
+                <label className="mini">年级（选填）<input className="cs-input" maxLength={20} placeholder={kidDerived ? `留空按生日推算：${kidDerived.grade_text}` : "如：小学三年级"} value={m.grade || ""} onChange={(e) => updateMember(idx, { grade: e.target.value })} /></label>
+              </> : null}
+              <label className="mini span-all">备注<input className="cs-input" maxLength={120} placeholder="选填，如：对芒果过敏 / 喜欢恐龙" value={m.notes || ""} onChange={(e) => updateMember(idx, { notes: e.target.value })} /></label>
+            </div>
+          </div>
+          );
+        })}
+        <div className="archive-add">
+          <select className="cs-input" aria-label="成员关系" value={newMember.relation} onChange={(e) => setNewMember({ ...newMember, relation: e.target.value })}>{relationOptions(newMember.relation).map((r) => <option key={r.key} value={r.key}>{r.label}</option>)}</select>
+          <input className="cs-input" maxLength={16} placeholder="成员称呼 / 姓名" value={newMember.name} onChange={(e) => setNewMember({ ...newMember, name: e.target.value })} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addMember(); } }} />
+          <button type="button" className="button soft" onClick={addMember}><Plus size={15} />添加家庭成员</button>
+        </div>
+      </ArchiveCard>
+
+      <ArchiveCard id="health" glyph="健" title="健康档案" subtitle="养生保健 · 慢性病管理" status={healthStatus}
+        open={open.health} onToggle={() => setOpen({ ...open, health: !open.health })}
+        summary={<>{healthReady ? healthSummaryParts.join(" · ") : "还没有健康信息 — 选「养生」场景前要先补上。"}</>}
+        footer={<><span className="archive-note">{healthReady ? "只保存在你的账号下，用于养生计划与后续慢病管理。" : "填任意一项健康信息即可启用健康档案。"}</span><button type="button" className="button primary" disabled={!!archiveBusy} onClick={() => void saveSection("health")}>{archiveBusy === "health" ? <LoaderCircle className="spin" size={16} /> : <Save size={16} />}保存健康档案</button></>}>
+        <p className="tt-hint">用于养生 / 保健场景和后续慢性病管理：身高体重算 BMI，血型、慢性病、过敏史供健康看板与提醒使用。</p>
+        <div className="archive-grid-fields">
+          <label className="mini">血型<select className="cs-input" value={health.blood_type || ""} onChange={(e) => setHealth({ blood_type: e.target.value })}><option value="">不填</option><option value="A">A 型</option><option value="B">B 型</option><option value="AB">AB 型</option><option value="O">O 型</option></select></label>
+          <label className="mini">身高（cm）<input className="cs-input" type="number" min={30} max={250} placeholder="如 175" value={health.height || ""} onChange={(e) => setHealth({ height: e.target.value })} /></label>
+          <label className="mini">体重（kg）<input className="cs-input" type="number" min={2} max={300} step={0.1} placeholder="如 68.5" value={health.weight || ""} onChange={(e) => setHealth({ weight: e.target.value })} /></label>
+          <label className="mini span-all">慢性病 / 长期状况<input className="cs-input" placeholder="如：高血压（2019 年起，服药控制）；没有可留空" value={health.conditions || ""} onChange={(e) => setHealth({ conditions: e.target.value })} /></label>
+          <label className="mini span-all">过敏史<input className="cs-input" placeholder="如：青霉素、芒果；没有可留空" value={health.allergies || ""} onChange={(e) => setHealth({ allergies: e.target.value })} /></label>
+          <label className="mini span-all">备注<input className="cs-input" placeholder="其他需要长期记住的信息（吸烟史、手术史等）" value={health.notes || ""} onChange={(e) => setHealth({ notes: e.target.value })} /></label>
+        </div>
+        <div className="grade-badge">
+          <span className="kicker">体征摘要</span>
+          <b>{health.blood_type ? `${health.blood_type} 型` : "—"}{health.height ? ` · ${health.height} cm` : ""}{health.weight ? ` · ${health.weight} kg` : ""}{bmi ? ` · BMI ${bmi}` : ""}</b>
+          <small>{healthReady ? "健康档案只保存在你的账号下；慢性病与过敏史会用于后续健康提醒。" : "填任意一项（身高体重 / 血型 / 慢病 / 过敏史）即可启用健康档案。"}</small>
+        </div>
+      </ArchiveCard>
     </div>
     <FamilyHomeSettings content={content} setContent={setContent} save={save} apply={apply} hasDevice={hasDevice} />
   </>;
 }
 
 function FamilyHomeSettings({ content, setContent, save, apply, hasDevice }: { content: ContentState; setContent: React.Dispatch<React.SetStateAction<ContentState>>; save: () => void; apply: () => void; hasDevice: boolean }) {
-  const [newMember, setNewMember] = useState("");
-  const [newMemberAdmin, setNewMemberAdmin] = useState(false);
-  function addMember() {
-    const name = newMember.trim();
-    if (!name || content.familyMembers.some(member => member.name === name)) return;
-    const makeAdmin = newMemberAdmin || content.familyMembers.length === 0;
-    setContent({ ...content, familyMembers: [...content.familyMembers.map(member => makeAdmin ? { ...member, role: "member" as const } : member), { name, role: makeAdmin ? "admin" : "member" }] });
-    setNewMember("");
-    setNewMemberAdmin(false);
-  }
-  function setAdmin(name: string) {
-    setContent({ ...content, familyMembers: content.familyMembers.map(member => ({ ...member, role: member.name === name ? "admin" : "member" })) });
-  }
   return <section className="member-card family-home-settings">
     <h3>家庭与设备位置</h3>
-    <p className="tt-hint">标记家庭日程中的设备管理员。此角色用于家庭资料展示；设备绑定、解绑和账号权限仍由当前登录账号的设备所有者权限控制。</p>
+    <p className="tt-hint">家庭成员统一在「个人信息 → 家庭档案」维护，保存家庭档案后会同步到家庭日程（设备管理员标记也随成员名单保留）；这里只设置家庭天气使用的设备所在城市。</p>
     <label className="mini">设备所在城市</label>
     <input className="cs-input" placeholder="例如：杭州市" value={content.weatherCity} onChange={e => setContent({ ...content, weatherCity: e.target.value })} />
     <p className="tt-hint">家庭天气优先使用这里的城市；留空时才回退到 小悟AI 的天气模式/全局位置。</p>
-    <label className="mini">家庭成员</label>
-    <div className="inline-form"><input placeholder="添加家庭成员姓名/称呼" value={newMember} onChange={e => setNewMember(e.target.value)} onKeyDown={e => { if (e.key === "Enter") addMember(); }} /><button className="button" onClick={addMember}><Plus size={15} />添加成员</button></div>
-    <label className="family-admin-option"><input type="checkbox" checked={newMemberAdmin || content.familyMembers.length === 0} disabled={content.familyMembers.length === 0} onChange={e => setNewMemberAdmin(e.target.checked)} />设为设备管理员{content.familyMembers.length === 0 ? "（首位成员自动设为管理员）" : ""}</label>
-    <div className="family-member-chips">{content.familyMembers.length ? content.familyMembers.map(member => <span className="family-member-chip" key={member.name}><b>{member.name}</b>{member.role === "admin" ? <em>设备管理员</em> : <button type="button" onClick={() => setAdmin(member.name)}>设为管理员</button>}<button aria-label={`移除${member.name}`} onClick={() => setContent({ ...content, familyMembers: content.familyMembers.filter(x => x.name !== member.name) })}><X size={13} /></button></span>) : <small className="tt-empty">还没有家庭成员，添加后可在日程中选择。</small>}</div>
     <div className="save-actions"><button className="button primary" onClick={save}><Save size={15} />保存家庭设置</button><button className="button soft" onClick={apply} disabled={!hasDevice}><Cloud size={15} />应用到设备</button></div>
   </section>;
 }
@@ -2044,11 +2589,12 @@ function ServiceConfigPanel({ user, notify }: { user: User | null; notify: (m: s
     } catch (e) { notify((e as Error).message); } finally { setBusy(false); }
   }
 
-  if (!user) return <EmptyState icon={<Settings2 />} title="登录后配置系统参数" text="这里集中管理启动服务的先决条件类密钥，例如快递100 实时查询所需的 KEY 与客户号。" action="请先登录" onAction={() => notify("请从右上角登录")} />;
+  if (!user) return <EmptyState icon={<Settings2 />} title="登录后配置系统参数" text="这里集中管理服务级配置：大模型接入方式与 Key（对话与作业识别共用）、快递100 实时查询密钥等。" action="请先登录" onAction={() => notify("请从右上角登录")} />;
 
   return <>
-    <div className="page-intro"><span className="kicker">SYSTEM CONFIG</span><h2>系统配置</h2><p>把原本要写在后端 <code>.env</code> 并重启才能生效的密钥，改为在后台直接填写。DB 中的值优先于环境变量；清空某项即可回退到 <code>.env</code>。</p></div>
+    <div className="page-intro"><span className="kicker">SYSTEM CONFIG</span><h2>系统配置</h2><p>服务级配置集中在这里：大模型接入方式与 Key、快递100 等第三方密钥。原本要写进后端 <code>.env</code> 并重启才能生效的项，改为在后台直接填写——DB 中的值优先于环境变量，清空某项即回退 <code>.env</code>。</p></div>
     <div className="profile-grid">
+      <LLMConfigCard user={user} notify={notify} />
       <div className="member-card">
         <h3>快递100 实时查询密钥</h3>
         <p className="tt-hint">「内容管理 → 快递查询」中的「查询物流」按钮依赖此密钥。来自 <code>.env</code> 的已有配置也会在此显示，状态见「来源」。</p>
@@ -2275,7 +2821,10 @@ type ExpressItem = {
 type FamilyEvent = { id: string; title: string; date: string; time?: string; member?: string; note?: string; category?: string; repeat?: string; reminder?: string };
 type FamilyListItem = { id: string; text: string; done?: boolean; date?: string; member?: string };
 type FamilyMember = { name: string; role: "admin" | "member" };
-type ContentState = { courseTable: CourseTable; notes: Note[]; homework: HomeworkItem[]; reading: ReadingItem[]; album: AlbumState; bills: BillItem[]; express: ExpressItem[]; familySchedule: FamilyEvent[]; familyShopping: FamilyListItem[]; familyAnniversaries: FamilyEvent[]; familyMembers: FamilyMember[]; weatherCity: string };
+type ContentState = { courseTable: CourseTable; notes: Note[]; homework: HomeworkItem[]; reading: ReadingItem[]; album: AlbumState; bills: BillItem[]; express: ExpressItem[]; familySchedule: FamilyEvent[]; familyShopping: FamilyListItem[]; familyAnniversaries: FamilyEvent[]; familyMembers: FamilyMember[]; weatherCity: string; fateProfile?: FateProfile; fateFocusYear?: number };
+
+// 传统文化 · 命理档案：只存出生信息，排盘每次由后端现算（lunar-python + iztro）。
+type FateProfile = { name?: string; gender?: "male" | "female"; birth?: string; birth_time?: string };
 
 const BILL_CATEGORIES: BillCategory[] = ["电费", "水费", "燃气费", "伙食费", "宽带费", "大模型费用", "其他"];
 const EXPRESS_COMPANIES = ["顺丰", "京东", "中通", "圆通", "韵达", "申通", "邮政EMS", "极兔", "德邦", "其他"];
@@ -2624,7 +3173,7 @@ function MessageBoardEditor({ deviceMac, hasDevice, unread, items, loading, noti
   </>;
 }
 
-type ContentTab = "course" | "messages" | "notes" | "homework" | "reading" | "album" | "bills" | "express" | "schedule" | "shopping" | "anniversaries" | "history" | "watchlist" | "reco" | "portfolio" | "gold";
+type ContentTab = "course" | "messages" | "notes" | "homework" | "reading" | "album" | "bills" | "express" | "schedule" | "shopping" | "anniversaries" | "history" | "watchlist" | "reco" | "portfolio" | "gold" | "fate";
 
 // 内容 tabs 随场景联动：理财场景直接给自选股 / 推荐股 / 资金管理，不再混入作业、缴费等学习家庭模块
 const CONTENT_TABS_BY_SCENE: Record<SceneKey, ContentTab[]> = {
@@ -2634,13 +3183,22 @@ const CONTENT_TABS_BY_SCENE: Record<SceneKey, ContentTab[]> = {
   health: ["notes", "messages", "history"],
   office: ["notes", "album", "messages", "history"],
   custom: ["notes", "album", "messages", "history"],
+  // 传统文化：只保留「命理档案」，其余内容模块在这个场景里没有意义
+  fate: ["fate"],
 };
 
-function ContentStudio({ content, setContent, save, savedAt, notify, apply, hasDevice, deviceMac, screen, sceneKey, aMode, bMode, user, device }: { content: ContentState; setContent: React.Dispatch<React.SetStateAction<ContentState>>; save: () => void; savedAt: string; notify: (m: string) => void; apply: () => void; hasDevice: boolean; deviceMac: string; screen: ScreenSpec; sceneKey: SceneKey; aMode: string; bMode: string; user: User | null; device?: Device }) {
+function ContentStudio({ content, setContent, save, savedAt, notify, apply, hasDevice, deviceMac, screen, sceneKey, aMode, bMode, user, device, archive, onFixArchive }: { content: ContentState; setContent: React.Dispatch<React.SetStateAction<ContentState>>; save: () => void; savedAt: string; notify: (m: string) => void; apply: () => void; hasDevice: boolean; deviceMac: string; screen: ScreenSpec; sceneKey: SceneKey; aMode: string; bMode: string; user: User | null; device?: Device; archive: UserArchive; onFixArchive: (s: ArchiveSection) => void }) {
   const { weatherPreview, weatherLoading, weatherError } = useDualWeatherPreview(sceneKey === "family" && aMode === "family-weather", deviceMac, content.weatherCity);
   const [tab, setTab] = useState<ContentTab>("notes");
   const messages = useMessages(deviceMac);
   const sceneTabs = CONTENT_TABS_BY_SCENE[sceneKey] || CONTENT_TABS_BY_SCENE.family;
+  // 传统文化：命理档案还没填生日时，用《基本档案》的出生信息自动带入，选场景即可排盘
+  useEffect(() => {
+    if (sceneKey !== "fate") return;
+    if ((content.fateProfile || {}).birth) return;
+    if (!(archive.basic?.birth || "").trim()) return;
+    setContent((prev) => ((prev.fateProfile || {}).birth ? prev : { ...prev, fateProfile: fateProfileFromBasic(archive.basic) }));
+  }, [sceneKey, archive.basic?.birth]);  // eslint-disable-line react-hooks/exhaustive-deps
   // 切场景后当前 tab 若不属于该场景，落到该场景第一个模块
   useEffect(() => {
     if (!sceneTabs.includes(tab)) setTab(sceneTabs[0]);
@@ -2662,16 +3220,31 @@ function ContentStudio({ content, setContent, save, savedAt, notify, apply, hasD
     reco: { label: "推荐股", icon: <Sparkles size={16} /> },
     portfolio: { label: "资金管理", icon: <WalletCards size={16} /> },
     gold: { label: "黄金/期货", icon: <Coins size={16} /> },
+    fate: { label: "命理档案", icon: <Sparkles size={16} /> },
   };
   return <>
     <div className="page-intro row"><div><span className="kicker">CONTENT STUDIO · {scenes[sceneKey].name.toUpperCase()}</span><h2>内容管理 · {scenes[sceneKey].name}场景</h2><p>当前场景只显示相关模块：{sceneTabs.map((k) => tabMeta[k].label).join(" / ")}。切换场景后内容配置自动跟随。</p></div><div className="save-state"><ShieldCheck size={17} />{savedAt ? `模式保存于 ${savedAt}` : "配置尚未保存"}</div></div>
-    <DualPreview content={content} screen={screen} sceneKey={sceneKey} aMode={aMode} bMode={bMode} weatherPreview={weatherPreview} weatherLoading={weatherLoading} weatherError={weatherError} />
+    <ArchiveNeedBanner section={archiveSectionFor(sceneKey, [aMode, bMode])} archive={archive} onFix={onFixArchive} />
+    <DualPreview content={content} screen={screen} sceneKey={sceneKey} aMode={aMode} bMode={bMode} weatherPreview={weatherPreview} weatherLoading={weatherLoading} weatherError={weatherError} deviceMac={deviceMac} />
     <div className="content-tabs">
       {sceneTabs.map((k) => <button key={k} className={tab === k ? "active" : ""} onClick={() => setTab(k)}>
         {tabMeta[k].icon}{tabMeta[k].label}
         {k === "messages" && messages.unread > 0 ? <span className="tab-badge">{messages.unread}</span> : null}
       </button>)}
     </div>
+    {tab === "fate"
+      ? <FateProfileEditor
+          value={content.fateProfile || {}}
+          year={content.fateFocusYear}
+          onChange={(fateProfile) => setContent({ ...content, fateProfile })}
+          onYear={(fateFocusYear) => setContent({ ...content, fateFocusYear })}
+          deviceMac={deviceMac}
+          screen={screen}
+          aMode={aMode}
+          bMode={bMode}
+          basic={archive.basic}
+        />
+      : null}
     {tab === "watchlist"
       ? <FinanceWatchlist user={user} notify={notify} device={device} embedded />
       : tab === "reco"
@@ -2975,7 +3548,7 @@ function CourseTableEditor({ value, onChange, notify }: { value: CourseTable; on
       <div className="modal-backdrop" onMouseDown={(e) => e.currentTarget === e.target && setEdit(null)}>
         <div className="modal">
           <button className="modal-close" onClick={() => setEdit(null)}><X size={18} /></button>
-          <img className="modal-brand" src={`${BASE_PATH}/logo.png`} alt="森穹小悟"/>
+          <img className="modal-brand xw-header-logo" src={`${BASE_PATH}/logo-header.png`} alt="小悟 AI"/>
           <h2>{`周${TT_DAYS[edit.day]} 第${edit.period + 1}节`}</h2>
           <p>填写课程信息，留空即删除该格。</p>
           <label>课程名称<input className="cs-input" type="text" maxLength={39} value={name} onChange={(e) => setName(e.target.value)} placeholder="如：高等数学" /></label>
@@ -3684,21 +4257,26 @@ function aModePreview(mode: string, content: ContentState): React.ReactNode {
 }
 
 // 双屏实时预览：A 屏=便签/作业/阅读，B 屏=课程表；两块屏各自按面板色数出图
-function DualPreview({ content, screen, sceneKey, aMode, bMode, weatherPreview, weatherLoading, weatherError }: { content: ContentState; screen: ScreenSpec; sceneKey: SceneKey; aMode?: string; bMode?: string; weatherPreview?: DualWeatherPreview | null; weatherLoading?: boolean; weatherError?: string }) {
+function DualPreview({ content, screen, sceneKey, aMode, bMode, weatherPreview, weatherLoading, weatherError, deviceMac }: { content: ContentState; screen: ScreenSpec; sceneKey: SceneKey; aMode?: string; bMode?: string; weatherPreview?: DualWeatherPreview | null; weatherLoading?: boolean; weatherError?: string; deviceMac?: string }) {
   const dims = screen.size === "5.83" ? "648 × 480" : "400 × 300";
   const bColor = panelColorName(screen.bColors);
   const aColor = panelColorName(screen.aColors);
   const mode = aMode || defaultMode(sceneKey, "a");
   const bModeKey = bMode || defaultMode(sceneKey, "b");
+  const aModeText = (SCENE_MODES[sceneKey]?.a as { key: string; label: string }[] | undefined)?.find((m) => m.key === mode)?.label || aModeLabel(mode);
   const bModeText = (SCENE_MODES[sceneKey]?.b as { key: string; label: string }[] | undefined)?.find((m) => m.key === bModeKey)?.label || "课程表";
   const family = sceneKey === "family";
+  const fate = sceneKey === "fate";
+  const fateMac = deviceMac ? `&mac=${encodeURIComponent(deviceMac)}` : "";
   return (
     <div className="card-pad dual-preview-card">
-      <div className="tt-grid-head"><span>双屏实时预览</span><span className="tt-hint">{family ? `A 屏${aMode === "family-weather" ? "天气" : aMode === "family" ? "家庭共享看板" : "家庭提醒"} · B 屏${bMode === "calendar" ? "家庭日程" : bMode === "family" ? "家庭共享看板" : "相册"}` : `A 屏${aModeLabel(mode)}（${aColor}） · B 屏${bModeText}（${bColor}）`}，编辑即时刷新</span></div>
+      <div className="tt-grid-head"><span>双屏实时预览</span><span className="tt-hint">{family ? `A 屏${aMode === "family-weather" ? "天气" : aMode === "family" ? "家庭共享看板" : "家庭提醒"} · B 屏${bMode === "calendar" ? "家庭日程" : bMode === "family" ? "家庭共享看板" : "相册"}` : `A 屏${aModeText}（${aColor}） · B 屏${bModeText}（${bColor}）`}，编辑即时刷新</span></div>
       <div className="dual-preview">
         <div className="preview-card a">
           <div className="preview-meta"><span>实时预览 · A 屏</span><small>{dims} · {aColor}</small></div>
-          {family ? aMode === "family-weather"
+          {fate
+            ? <div className="kline-full"><img className="kline-full-img" alt="A 屏命理排盘" src={`${BASE_PATH}/api/preview?persona=DUAL_A&w=400&h=300&colors=${screen.aColors}&forceColors=${screen.aColors}&sceneKey=fate&aMode=${encodeURIComponent(mode)}&bMode=${encodeURIComponent(bModeKey)}${fateMac}&v=fate-a-${encodeURIComponent(mode)}`} /></div>
+            : family ? aMode === "family-weather"
             ? <WeatherBoard data={weatherPreview} loading={!!weatherLoading} error={weatherError || ""} city={content.weatherCity || "设备城市"} />
             : <FamilyTodayScreen content={content} mode={aMode} />
             : sceneKey === "finance" && mode !== "notes"
@@ -3708,7 +4286,9 @@ function DualPreview({ content, screen, sceneKey, aMode, bMode, weatherPreview, 
         <div className="dp-mid"><span>双屏协同</span></div>
         <div className="preview-card b">
           <div className="preview-meta"><span>实时预览 · B 屏</span><small>{dims} · {bColor}</small></div>
-          {family ? bMode === "calendar" ? <FamilyWeekScreen content={content} /> : bMode === "album" ? <AlbumPreview album={content.album} /> : <FamilyTodayScreen content={content} mode="family" /> : sceneKey === "finance" ? <FinanceModePreview kind="b" mode={bMode || "finance-trend"} /> : (() => {
+          {fate
+            ? <div className="kline-full"><img className="kline-full-img" alt="B 屏命理流运" src={`${BASE_PATH}/api/preview?persona=DUAL_B&w=400&h=300&colors=${screen.bColors}&forceColors=${screen.bColors}&sceneKey=fate&aMode=${encodeURIComponent(mode)}&bMode=${encodeURIComponent(bModeKey)}${fateMac}&v=fate-b-${encodeURIComponent(bModeKey)}`} /></div>
+            : family ? bMode === "calendar" ? <FamilyWeekScreen content={content} /> : bMode === "album" ? <AlbumPreview album={content.album} /> : <FamilyTodayScreen content={content} mode="family" /> : sceneKey === "finance" ? <FinanceModePreview kind="b" mode={bMode || "finance-trend"} /> : (() => {
             const todayIdx = (new Date().getDay() + 6) % 7;
             const hasCourse = (content.courseTable.periods || []).some((_, p) => !!content.courseTable.grid?.[todayIdx]?.[p]?.name);
             return !hasCourse && (content.album?.photos?.length || 0) > 0
@@ -3759,4 +4339,72 @@ function FamilyWeekScreen({ content }: { content: ContentState }) {
   </div>;
 }
 
-function Modal({title,subtitle,onClose,children}:{title:string;subtitle:string;onClose:()=>void;children:React.ReactNode}){return <div className="modal-backdrop" onMouseDown={e=>e.currentTarget===e.target&&onClose()}><div className="modal"><button className="modal-close" onClick={onClose}><X size={18}/></button><img className="modal-brand" src={`${BASE_PATH}/logo.png`} alt="森穹小悟"/><h2>{title}</h2><p>{subtitle}</p><div className="modal-body">{children}</div></div></div>}
+function Modal({title,subtitle,onClose,children}:{title:string;subtitle:string;onClose:()=>void;children:React.ReactNode}){return <div className="modal-backdrop" onMouseDown={e=>e.currentTarget===e.target&&onClose()}><div className="modal"><button className="modal-close" onClick={onClose}><X size={18}/></button><img className="modal-brand xw-header-logo" src={`${BASE_PATH}/logo-header.png`} alt="小悟 AI"/><h2>{title}</h2><p>{subtitle}</p><div className="modal-body">{children}</div></div></div>}
+
+// 传统文化 · 命理档案：只填出生信息，排盘由后端现算（lunar-python + iztro-py）。
+// 右侧两张图直接打后端 /api/fate/preview，和设备拉到的图是同一套渲染。
+function FateProfileEditor({ value, year, onChange, onYear, deviceMac, screen, aMode, bMode, basic }: {
+  value: FateProfile; year?: number;
+  onChange: (v: FateProfile) => void; onYear: (y?: number) => void;
+  deviceMac: string; screen: ScreenSpec; aMode?: string; bMode?: string; basic?: ArchiveBasic;
+}) {
+  const nextYear = new Date().getFullYear() + 1;
+  const focusYear = year || nextYear;
+  const set = (patch: Partial<FateProfile>) => onChange({ ...value, ...patch });
+  const q = new URLSearchParams({
+    name: value.name || "",
+    gender: value.gender || "male",
+    birth: value.birth || "",
+    birth_time: value.birth_time || "12:00",
+    year: String(focusYear),
+  });
+  // 预览图与「双屏配置」所选体系一致：A 流年运势（摘要+曲线）→ B 四柱八字命盘；
+  // A 紫微→B 紫微流运；A 四柱（旧版式）→B 八字流运
+  const aKey = fateAKey(aMode || "fate-sign");
+  const bFinal = fateBCompatible(aKey, bMode || "") ? (bMode || "") : fateBModeForA(aKey);
+  const dims = screen.size === "5.83" ? "648 × 480" : "400 × 300";
+  const aScreen = aKey === "fate-ziwei" ? "ZIWEI" : aKey === "fate-sign" ? "SIGN" : "A";
+  const aSrc = `${BASE_PATH}/api/fate/preview?screen=${aScreen}&colors=${screen.aColors}&w=400&h=300&${q.toString()}`;
+  const bSrc = `${BASE_PATH}/api/fate/preview?screen=B&mode=${encodeURIComponent(bFinal)}&colors=${screen.bColors}&w=400&h=300&${q.toString()}`;
+  const aTitle = aKey === "fate-ziwei" ? "紫微斗数十二宫" : aKey === "fate-sign" ? "流年运势" : "四柱八字";
+  const aDesc = aKey === "fate-ziwei" ? `${dims} · 十二宫 / 主星亮度 / 命宫高亮`
+    : aKey === "fate-sign" ? `${dims} · 星座属相 / 四柱摘要 / ${focusYear} 五维运势曲线`
+    : `${dims} · 四柱 / 十神 / 大运 / ${focusYear} 流年`;
+  const bTitle = bFinal === "fate-ziwei-yun" ? "紫微流运" : bFinal === "ziwei" ? "紫微斗数十二宫"
+    : bFinal === "fate-sign" ? "星座摘要" : bFinal === "fate-bazi" ? "四柱八字命盘" : "八字流运";
+  const bDesc = bFinal === "fate-ziwei-yun" ? `${dims} · 大限 / 流年 / 流年四化`
+    : bFinal === "ziwei" ? `${dims} · 十二宫 / 主星亮度 / 命宫高亮`
+    : bFinal === "fate-sign" ? `${dims} · 星座 / 四柱摘要`
+    : bFinal === "fate-bazi" ? `${dims} · 四柱 / 十神 / 大运 / ${focusYear} 流年解读`
+    : `${dims} · 大运 / ${focusYear} 流年 / 流月`;
+  return <>
+    <div className="card-pad">
+      <div className="tt-hint">
+        填的是一份「命理档案」：阳历生日 + 出生钟点（不确定就选时辰中点，别乱猜）。
+        排盘口径固定为立春换年、起运按分钟折算；A 屏放星座摘要 + 目标流年运势曲线
+        （事业 / 爱情 / 健康 / 家庭 / 学业五维评分与综合分，按十神生克规则推算），
+        B 屏放四柱八字命盘（四柱 / 十神 / 大运 / 流年解读）；选紫微时 A 十二宫 → B 紫微流运。
+        评分与传统命理内容仅供文化体验，细节追问可交给语音。
+      </div>
+      <div className="note-compose" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(150px,1fr))", gap: 10 }}>
+        <label className="mini">称呼<input className="cs-input" value={value.name || ""} maxLength={12} placeholder="如：小悟" onChange={(e) => set({ name: e.target.value })} /></label>
+        <label className="mini">性别<select className="cs-input" value={value.gender || "male"} onChange={(e) => set({ gender: e.target.value as "male" | "female" })}><option value="male">男</option><option value="female">女</option></select></label>
+        <label className="mini">阳历生日<input className="cs-input" type="date" value={value.birth || ""} onChange={(e) => set({ birth: e.target.value })} /></label>
+        <label className="mini">出生钟点<input className="cs-input" type="time" value={value.birth_time || "12:00"} onChange={(e) => set({ birth_time: e.target.value })} /></label>
+        <label className="mini">看哪一年<input className="cs-input" type="number" min={1900} max={2100} value={focusYear} onChange={(e) => onYear(Number(e.target.value) || nextYear)} /></label>
+      </div>
+      <p className="tt-hint" style={{ marginTop: 10 }}>出生信息默认取自「个人信息 → 基本档案」{basic?.birth ? `（当前基本档案：${basic.name || "本人"} · ${basic.birth}${basic.birth_time ? ` ${basic.birth_time}` : ""}）` : "；基本档案还没填阳历生日，建议先去补上，或直接在这里填写"}。这里的改动只作用于当前设备的命理内容。</p>
+      {!value.birth ? <div className="tt-empty">填上生日，右边两张图就会排出这个人的命盘与流运。</div> : null}
+    </div>
+    <div className="ss-live-grid" style={{ padding: "0 16px 16px" }}>
+      <div className="ss-live-item">
+        <img src={aSrc} alt={`A 屏${aTitle}预览`} />
+        <div><b>A 屏 · {aTitle}</b><span>{aDesc}{deviceMac ? ` · ${deviceMac}` : ""}</span><a href={aSrc} target="_blank" rel="noreferrer">新窗口打开</a></div>
+      </div>
+      <div className="ss-live-item">
+        <img src={bSrc} alt={`B 屏${bTitle}预览`} />
+        <div><b>B 屏 · {bTitle}</b><span>{bDesc}{deviceMac ? ` · ${deviceMac}` : ""}</span><a href={bSrc} target="_blank" rel="noreferrer">新窗口打开</a></div>
+      </div>
+    </div>
+  </>;
+}

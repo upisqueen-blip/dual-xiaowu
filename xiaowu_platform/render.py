@@ -632,6 +632,8 @@ def _a_mode_has_data(mode: str, dual_config: Optional[dict]) -> bool:
     if mode == "notes":
         items = content.get("notes") or []
         return any(isinstance(n, dict) and (n.get("persistent") or (n.get("date") or today) == today) for n in items)
+    if mode == "weread":
+        return True
     if mode == "album":
         return bool(_album_photos(dual_config))
     return True
@@ -1819,6 +1821,925 @@ def _draw_message_badge(img: Image.Image, unread: int, colors: int = 2) -> Image
     return img
 
 
+# ── 传统文化 · 命理排盘（A 屏八字 / B 屏紫微） ─────────────────
+# 排盘在 fate.py（lunar-python + iztro-py），这里只负责把结构化结果塞进
+# 400x300。字号仍按 w/400 缩放，5.83 寸屏也能直接复用同一套版式。
+def archive_fate_profile(mac: str) -> dict:
+    """设备主人《基本档案》里的出生信息 —— 排盘的兜底来源。
+
+    后台「个人信息 → 基本档案」存的是 user_profiles.archive.basic，
+    和设备的 content_configs 是两张表：只填基本档案、没在内容管理里
+    再点一次保存时，content 里没有 fateProfile，设备与后台预览都会显示
+    「还没有在后台填写生日」。这里按 mac → 绑定账号 → 档案 兜底。
+    """
+    mac = str(mac or "").strip()
+    if not mac or mac.upper() == "DEMO":
+        return {}
+    try:
+        owner = store.device_owner(mac) or store.get_device_owner(mac)
+        if not owner:
+            return {}
+        archive = store.get_user_profile(owner, "archive") or {}
+        if not isinstance(archive, dict):
+            return {}
+        # 新结构 {basic:{...}, health:{...}, family:[...]}；旧扁平结构把出生字段放在顶层
+        basic = archive.get("basic") if isinstance(archive.get("basic"), dict) else archive
+        birth = str(basic.get("birth") or "").strip()
+        if not birth:
+            return {}
+        gender_raw = str(basic.get("gender") or "").strip()
+        gender = "female" if gender_raw in ("female", "女", "F", "f") else "male"
+        return {
+            "name": str(basic.get("name") or "").strip(),
+            "gender": gender,
+            "birth": birth,
+            "birth_time": str(basic.get("birth_time") or "").strip() or "12:00",
+        }
+    except Exception:  # noqa: BLE001 - 排盘兜底失败不应拖垮整张图
+        logger.warning("[FATE] archive fallback failed for %s", mac, exc_info=True)
+        return {}
+
+
+def _fate_profile(cfg_root: dict, mac: str = "") -> dict:
+    fate_cfg = (cfg_root.get("config") or {}).get("fate") or {}
+    profile = fate_cfg.get("profile") or (cfg_root.get("content") or {}).get("fateProfile")
+    profile = dict(profile) if isinstance(profile, dict) else {}
+    if not str(profile.get("birth") or "").strip():
+        # 设备内容里没有填过生日 → 回落到基本档案；已填的称呼/性别优先
+        fallback = archive_fate_profile(mac)
+        if fallback:
+            profile = {**fallback, **{k: v for k, v in profile.items() if v}}
+    return profile
+
+
+def _fate_focus_year(cfg_root: dict) -> Optional[int]:
+    raw = (cfg_root.get("content") or {}).get("fateFocusYear") or \
+        ((cfg_root.get("config") or {}).get("fate") or {}).get("focus_year")
+    try:
+        return int(raw) if raw else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _fate_data(cfg_root: dict, mac: str = "") -> dict:
+    """每次都重新取（compute 内部有 30 秒缓存），保证后台改生日立刻生效。"""
+    from . import fate as _fate
+    return _fate.compute(_fate_profile(cfg_root, mac), _fate_focus_year(cfg_root))
+
+
+def _fate_empty(draw, w: int, h: int, s: float, message: str) -> None:
+    f_big = _load_cjk(max(13, int(15 * s)), bold=True)
+    f_small = _load_cjk(max(9, int(11 * s)))
+    title = "传统文化 · 命理排盘"
+    draw.text((int(14 * s), int(16 * s)), title, fill=0, font=f_big)
+    draw.text((int(14 * s), int(h * 0.44)),
+              _ellipsis_text(draw, message, f_small, int((w - 28 * s))), fill=0,
+              font=f_small)
+    draw.text((int(14 * s), int(h - 26 * s)), "在后台「基本档案」填阳历生日即可排盘",
+              fill=0, font=f_small)
+
+
+def _render_fate_bazi(data: dict, w: int, h: int, colors: int = 2,
+                      battery: Optional[int] = None, mac: str = "") -> Image.Image:
+    """四柱八字盘 + 当前大运 + 目标流年解读。四色屏上会加黄底当前大运与红色十神。"""
+    img = _new_canvas(w, h, colors)
+    draw = ImageDraw.Draw(img)
+    s = scale_of(w)
+    if not data.get("ok"):
+        _fate_empty(draw, w, h, s, str(data.get("reason") or "排盘失败"))
+        return img
+
+    fg, red, yellow, on_dark = _fate_palette(colors)
+    accent = red if colors >= 3 else fg
+    f_title = _load_cjk(max(13, int(16 * s)), bold=True)
+    f_meta = _load_cjk(max(8, int(10 * s)))
+    f_head = _load_cjk(max(8, int(10 * s)))
+    f_ss = _load_cjk(max(8, int(10 * s)))
+    f_gz = _load_cjk(max(15, int(21 * s)), bold=True)
+    f_small = _load_cjk(max(7, int(9 * s)))
+    f_mid = _load_cjk(max(9, int(12 * s)), bold=True)
+    pad = int(12 * s)
+
+    # 标题 + 右上角尾号/电量（与其它页面一致的排布习惯）
+    draw.text((pad, int(7 * s)), "八字命盘", fill=fg, font=f_title)
+    tail = mac.replace(":", "")[-4:] if mac else ""
+    right = f"{tail} · " if tail else ""
+    if battery is not None:
+        right += f"{int(battery)}%"
+    if right:
+        draw.text((w - pad - _text_w(draw, right, f_meta), int(11 * s)), right,
+                  fill=fg, font=f_meta)
+
+    subtitle = (f"{data['birth']} · 属{data['zodiac']} · {data['sign']} · "
+                f"日主{data['day_master_text']}")
+    draw.text((pad, int(27 * s)),
+              _ellipsis_text(draw, subtitle, f_meta, w - pad * 2), fill=fg, font=f_meta)
+    draw.line([(pad, int(41 * s)), (w - pad, int(41 * s))], fill=fg, width=1)
+
+    # 四柱表：年/月/日/时四列，列内依次是十神、干支、藏干、纳音、地势
+    labels = [("年柱", "year"), ("月柱", "month"), ("日柱", "day"), ("时柱", "time")]
+    col_w = (w - pad * 2) / 4
+    y_head, y_ss, y_gz = int(46 * s), int(60 * s), int(73 * s)
+    y_cang, y_nayin, y_dishi = int(101 * s), int(113 * s), int(125 * s)
+    for i, (label, key) in enumerate(labels):
+        p = data["pillars"][key]
+        cx = pad + col_w * i + col_w / 2
+
+        def center(text: str, y: int, font, fill=None, limit: float = col_w - 6 * s):
+            t = _ellipsis_text(draw, text, font, int(limit))
+            draw.text((cx - _text_w(draw, t, font) / 2, y), t,
+                      fill=fg if fill is None else fill, font=font)
+
+        # 十神（年/月/时）着色：四色屏用红，黑白屏自动回落黑
+        shishen = p["shishen_gan"] or "日主"
+        t_label = f"{label} "
+        tw = _text_w(draw, t_label, f_head) + _text_w(draw, shishen, f_ss)
+        x0 = cx - tw / 2
+        draw.text((x0, y_head), t_label, fill=fg, font=f_head)
+        draw.text((x0 + _text_w(draw, t_label, f_head), y_head), shishen,
+                  fill=accent, font=f_ss)
+        # 干支拆两字横排，比竖排更省高度，也更好认；日柱的天干（日主）标红
+        gz = p["ganzhi"]
+        if key == "day" and colors >= 3 and len(gz) == 2:
+            gw = _text_w(draw, gz[0], f_gz) + _text_w(draw, gz[1], f_gz)
+            gx = cx - gw / 2
+            draw.text((gx, y_gz), gz[0], fill=accent, font=f_gz)
+            draw.text((gx + _text_w(draw, gz[0], f_gz), y_gz), gz[1], fill=fg, font=f_gz)
+        else:
+            center(gz, y_gz, f_gz)
+        center("/".join(p["canggan"]) or "-", y_cang, f_small)
+        center(p["nayin"], y_nayin, f_small)
+        center(p["dishi"], y_dishi, f_small)
+        if i:  # 列分隔线，避免四柱黏在一起
+            x = pad + col_w * i
+            draw.line([(x, int(44 * s)), (x, int(138 * s))], fill=fg, width=1)
+
+    draw.line([(pad, int(140 * s)), (w - pad, int(140 * s))], fill=fg, width=1)
+
+    # 大运：一行九步，当前这一步用黄底（黑白屏反白），一眼看到"人在哪一运"
+    cur = data.get("current_dayun") or {}
+    dayun = data.get("dayun") or []
+    head = f"大运 · {cur.get('ganzhi', '--')}（{cur.get('from', '')}–{cur.get('to', '')}）"
+    draw.text((pad, int(145 * s)), head, fill=fg, font=f_mid)
+    if cur.get("shishen"):
+        hw = _text_w(draw, head, f_mid)
+        draw.text((pad + hw + int(3 * s), int(145 * s)), cur.get("shishen", ""),
+                  fill=accent, font=f_mid)
+    if cur and cur.get("age_from") is not None:
+        age_r = f"虚岁{cur.get('age_from')}–{cur.get('age_to')}"
+        draw.text((w - pad - _text_w(draw, age_r, f_small), int(148 * s)), age_r,
+                  fill=fg, font=f_small)
+
+    box_y, box_h = int(162 * s), int(30 * s)
+    gap = max(1, int(2 * s))
+    box_w = (w - pad * 2) / max(1, len(dayun)) if dayun else 0
+    for i, item in enumerate(dayun):
+        x0 = pad + box_w * i
+        x1 = x0 + box_w - gap
+        y1 = box_y + box_h
+        active = item is cur or (cur and item.get("index") == cur.get("index"))
+        if active:
+            if colors >= 4:
+                fill_c, txt_c = yellow, 0
+            elif colors >= 3:
+                fill_c, txt_c = red, 1
+            else:
+                fill_c, txt_c = 0, 1
+            draw.rectangle([x0, box_y, x1, y1], fill=fill_c)
+        else:
+            draw.rectangle([x0, box_y, x1, y1], outline=fg, width=1)
+            txt_c = fg
+        gz = item.get("ganzhi", "")
+        g_font = _load_cjk(max(9, int(12 * s)), bold=bool(active))
+        draw.text((x0 + (box_w - _text_w(draw, gz, g_font)) / 2, box_y + int(3 * s)),
+                  gz, fill=txt_c, font=g_font)
+        age = f"{item.get('age_from', '')}"
+        a_font = _load_cjk(max(7, int(8 * s)))
+        draw.text((x0 + (box_w - _text_w(draw, age, a_font)) / 2, box_y + int(19 * s)),
+                  age, fill=txt_c, font=a_font)
+
+    # 流年：目标年份（默认明年）的干支、虚岁、天干地支十神
+    ft = data.get("fortune") or {}
+    ln = data.get("liunian") or {}
+    y_ln = int(197 * s)
+    if ln:
+        draw.text((pad, y_ln - int(1 * s)), "流年", fill=accent, font=f_mid)
+        main_x = pad + int(28 * s)
+        main_t = f"{ln['year']} {ln['ganzhi']}年 · 虚岁{ln['age']}"
+        draw.text((main_x, y_ln - int(1 * s)), main_t, fill=fg, font=f_mid)
+        detail = f"{ln.get('shishen', '')} · {ln.get('zhi_shishen', '')}"
+        draw.text((w - pad - _text_w(draw, detail, f_meta), y_ln + int(1 * s)),
+                  detail, fill=accent, font=f_meta)
+    else:
+        draw.text((pad, y_ln), f"{data.get('focus_year')} 年不在已排大运范围内",
+                  fill=f_meta, font=f_meta)
+
+    # 流年解读：一句话十神取象 + 一句冲合/健康提醒
+    ln_lines = [str(x).strip() for x in (ft.get("liunian_lines") or []) if str(x).strip()]
+    y_tip = int(214 * s)
+    for line in ln_lines[:2]:
+        draw.text((pad, y_tip), _ellipsis_text(draw, line, f_small, w - pad * 2),
+                  fill=fg, font=f_small)
+        y_tip += int(13 * s)
+
+    # 命宫 / 胎元 / 紫微命宫主星：给语音追问留个抓手
+    zw = data.get("ziwei") or {}
+    soul = zw.get("soul_palace") or {}
+    soul_stars = "/".join(x["name"] for x in soul.get("stars", [])) or "空宫"
+    hint = "问细节喊「你好小悟」"
+    hint_w = _text_w(draw, hint, f_small)
+    draw.text((w - pad - hint_w, int(243 * s)), hint, fill=fg, font=f_small)
+    extra = (f"命宫{data.get('minggong', '')} · 胎元{data.get('taiyuan', '')}"
+             + (f" · 紫微命宫{soul_stars}" if zw else ""))
+    draw.text((pad, int(243 * s)),
+              _ellipsis_text(draw, extra, f_small, w - pad * 2 - hint_w - int(8 * s)),
+              fill=fg, font=f_small)
+
+    # 底部两行：起运时刻 + 免责声明（合规口径，别把命理说成预测）
+    draw.line([(pad, int(h - 34 * s)), (w - pad, int(h - 34 * s))], fill=fg, width=1)
+    draw.text((pad, int(h - 29 * s)),
+              f"起运 {data['yun']['start_text']}（{data['yun']['start_solar']}）",
+              fill=fg, font=f_small)
+    draw.text((pad, int(h - 16 * s)), "传统民俗文化内容 · 仅供文化体验", fill=fg, font=f_small)
+    return img
+
+
+def _render_fate_ziwei(data: dict, w: int, h: int, colors: int = 4) -> Image.Image:
+    """B 屏：紫微斗数十二宫（外圈 4x4，中间 2x2 留给摘要）。命宫用红框标出。"""
+    img = _new_canvas(w, h, colors)
+    draw = ImageDraw.Draw(img)
+    s = scale_of(w)
+    zw = data.get("ziwei") or {}
+    if not data.get("ok") or not zw:
+        return _render_fate_sign(data, w, h, colors)
+
+    margin = int(3 * s)
+    cell_w, cell_h = (w - margin * 2) / 4, (h - margin * 2) / 4
+    layout = zw.get("layout") or {}
+    f_palace = _load_cjk(max(8, int(10 * s)))
+    f_star = _load_cjk(max(9, int(12 * s)), bold=True)
+    f_tiny = _load_cjk(max(7, int(8 * s)))
+    fg, red, yellow, on_dark = _fate_palette(colors)
+    accent = red if colors >= 3 else fg  # 四色/三色屏用红，黑白屏退回黑色描边
+    inner = int(6 * s)
+
+    for p in zw.get("palaces") or []:
+        row, col = (layout.get(p["branch"]) or [0, 0])[:2]
+        x0 = margin + col * cell_w
+        y0 = margin + row * cell_h
+        x1, y1 = x0 + cell_w, y0 + cell_h
+        is_soul = p["name"] == "命宫"
+        if is_soul and yellow is not None:
+            # 四色屏：命宫整格铺黄，红框压边，一眼锁定「我」的位置
+            draw.rectangle([x0, y0, x1 - 1, y1 - 1], fill=yellow, outline=accent,
+                           width=max(2, int(3 * s)))
+        else:
+            draw.rectangle([x0, y0, x1 - 1, y1 - 1],
+                           outline=accent if is_soul else fg,
+                           width=max(2, int(3 * s)) if is_soul else 1)
+        # 宫名（左）+ 干支（右）
+        draw.text((x0 + inner, y0 + int(3 * s)), p["name"],
+                  fill=accent if is_soul else fg, font=f_palace)
+        gz = p["ganzhi"]
+        draw.text((x1 - inner - _text_w(draw, gz, f_tiny),
+                   y0 + int(4 * s)), gz, fill=fg, font=f_tiny)
+        # 主星：最多两行，每行一颗，避免长名被截断
+        stars = p.get("stars") or []
+        if not stars:
+            draw.text((x0 + inner, y0 + int(22 * s)), "空宫", fill=fg, font=f_tiny)
+            continue
+        for i, star in enumerate(stars[:2]):
+            name = star["name"]
+            sy = y0 + int(18 * s) + i * int(16 * s)
+            draw.text((x0 + inner, sy),
+                      _ellipsis_text(draw, name, f_star, int(cell_w - 22 * s)),
+                      fill=fg, font=f_star)
+            bright = star.get("brightness") or ""
+            tx = x0 + inner + _text_w(draw, name, f_star) + int(2 * s)
+            if bright:
+                draw.text((tx, sy + int(3 * s)), bright, fill=fg, font=f_tiny)
+                tx += _text_w(draw, bright, f_tiny) + int(2 * s)
+            mut = str(star.get("mutagen") or "").strip()
+            if mut and colors >= 3 and tx + int(11 * s) < x1 - inner:
+                box = [tx, sy + int(2 * s), tx + int(11 * s), sy + int(13 * s)]
+                if mut in ("禄", "权") and yellow is not None:
+                    draw.rectangle(box, fill=yellow)
+                    draw.text((tx + int(1.5 * s), sy + int(3 * s)), mut, fill=0, font=f_tiny)
+                elif mut == "忌":
+                    draw.rectangle(box, fill=red)
+                    draw.text((tx + int(1.5 * s), sy + int(3 * s)), mut, fill=1, font=f_tiny)
+                else:
+                    draw.rectangle(box, outline=fg, width=1)
+                    draw.text((tx + int(1.5 * s), sy + int(3 * s)), mut, fill=fg, font=f_tiny)
+
+    # 中间 2x2 摘要区
+    box = [margin + cell_w, margin + cell_h, margin + cell_w * 3, margin + cell_h * 3]
+    draw.rectangle(box, outline=0, width=1)
+    cx = (box[0] + box[2]) / 2
+    f_name = _load_cjk(max(10, int(13 * s)), bold=True)
+    f_meta = _load_cjk(max(8, int(10 * s)))
+    f_tiny2 = _load_cjk(max(7, int(9 * s)))
+
+    def center(text: str, y: float, font, fill=0, limit: Optional[float] = None):
+        t = _ellipsis_text(draw, text, font, int(limit or (box[2] - box[0] - 8 * s)))
+        draw.text((cx - _text_w(draw, t, font) / 2, y), t, fill=fill, font=font)
+
+    name = data.get("name") or "紫微命盘"
+    soul = zw.get("soul_palace") or {}
+    if yellow is not None:
+        # 四色屏：称呼加黄签，中心区有暖色锚点
+        nw = _text_w(draw, name, f_name)
+        draw.rectangle([cx - nw / 2 - int(8 * s), box[1] + int(6 * s),
+                        cx + nw / 2 + int(8 * s), box[1] + int(26 * s)], fill=yellow)
+    center(name, box[1] + int(10 * s), f_name)
+    center(f"{data['birth']} {data['gender']}命 · 属{data['zodiac']}",
+           box[1] + int(30 * s), f_tiny2)
+    center(f"{zw.get('five_elements', '')} · 命宫{soul.get('ganzhi', '')}",
+           box[1] + int(48 * s), f_meta)
+    center(soul_stars_text(data), box[1] + int(68 * s), f_meta)
+    ln = data.get("liunian") or {}
+    if ln:
+        center(f"{ln['year']} {ln['ganzhi']} · 虚岁{ln['age']}",
+               box[1] + int(90 * s), f_meta, fill=accent)
+        center(f"{ln.get('shishen', '')} · {ln.get('zhi_shishen', '')}",
+               box[1] + int(108 * s), f_tiny2)
+    center("传统民俗文化 · 仅供文化体验", box[3] - int(16 * s), f_tiny2)
+    return img
+
+
+def soul_stars_text(data: dict) -> str:
+    soul = (data.get("ziwei") or {}).get("soul_palace") or {}
+    stars = "/".join(x["name"] for x in soul.get("stars", [])) or "空宫"
+    return f"命宫主星 {stars}"
+
+
+_FATE_DIM_KEYS = (("career", "事业"), ("love", "爱情"), ("health", "健康"),
+                   ("family", "家庭"), ("study", "学业"))
+
+
+def _catmull_rom(points: list[tuple[float, float]], steps: int = 14) -> list[tuple[float, float]]:
+    """过控制点的平滑曲线（Catmull-Rom 样条 → 折线），给 5 维运势曲线用。"""
+    if len(points) < 2:
+        return list(points)
+    pts = [points[0]] + list(points) + [points[-1]]
+    out: list[tuple[float, float]] = []
+    for i in range(1, len(pts) - 2):
+        x0, y0 = pts[i - 1]
+        x1, y1 = pts[i]
+        x2, y2 = pts[i + 1]
+        x3, y3 = pts[i + 2]
+        for t in range(steps):
+            u = t / steps
+            u2, u3 = u * u, u * u * u
+            x = 0.5 * ((2 * x1) + (-x0 + x2) * u
+                       + (2 * x0 - 5 * x1 + 4 * x2 - x3) * u2
+                       + (-x0 + 3 * x1 - 3 * x2 + x3) * u3)
+            y = 0.5 * ((2 * y1) + (-y0 + y2) * u
+                       + (2 * y0 - 5 * y1 + 4 * y2 - y3) * u2
+                       + (-y0 + 3 * y1 - 3 * y2 + y3) * u3)
+            out.append((x, y))
+    out.append(points[-1])
+    return out
+
+
+def _render_fate_sign(data: dict, w: int, h: int, colors: int = 4,
+                      battery: Optional[int] = None, mac: str = "") -> Image.Image:
+    """A 屏（黑白为主）：星座属相 + 四柱/大运/流年摘要 + 目标流年五维运势曲线。"""
+    img = _new_canvas(w, h, colors)
+    draw = ImageDraw.Draw(img)
+    s = scale_of(w)
+    pad = int(14 * s)
+    accent = 3 if colors >= 3 else 0
+    if not data.get("ok"):
+        _fate_empty(draw, w, h, s, str(data.get("reason") or "排盘失败"))
+        return img
+
+    f_big = _load_cjk(max(15, int(19 * s)), bold=True)
+    f_title = _load_cjk(max(11, int(12 * s)), bold=True)
+    f_val = _load_cjk(max(9, int(11 * s)), bold=True)
+    f_meta = _load_cjk(max(8, int(10 * s)))
+    f_small = _load_cjk(max(7, int(9 * s)))
+    f_tiny = _load_cjk(max(6, int(8 * s)))
+
+    # ── 标题：星座 + 属相 ──
+    draw.text((pad, int(5 * s)), f"{data['sign']} · 属{data['zodiac']}", fill=accent, font=f_big)
+    tail = mac.replace(":", "")[-4:] if mac else ""
+    right = f"{tail} · " if tail else ""
+    if battery is not None:
+        right += f"{int(battery)}%"
+    if right:
+        draw.text((w - pad - _text_w(draw, right, f_small), int(11 * s)), right,
+                  fill=0, font=f_small)
+    draw.text((pad, int(28 * s)),
+              f"{data['birth']} · {data['gender']}命 · 日主{data['day_master_text']}",
+              fill=0, font=f_meta)
+    draw.line([(pad, int(43 * s)), (w - pad, int(43 * s))], fill=0, width=1)
+
+    ft = data.get("fortune") or {}
+    scores = ft.get("scores") or {}
+    year = ft.get("year") or data.get("focus_year") or ""
+    label_x = pad
+    val_x = pad + int(27 * s)
+
+    # ── 四柱 + 命宫 ──
+    p = data["pillars"]
+    gz_text = "  ".join(p[k]["ganzhi"] for k in ("year", "month", "day", "time"))
+    y = int(48 * s)
+    draw.text((label_x, y + int(2 * s)), "四柱", fill=0, font=f_small)
+    draw.text((val_x, y), gz_text, fill=0, font=f_val)
+    mg = str(data.get("minggong") or "")
+    if mg:
+        mg_t = f"命宫 {mg}"
+        draw.text((w - pad - _text_w(draw, mg_t, f_small), y + int(2 * s)), mg_t,
+                  fill=0, font=f_small)
+
+    # ── 日主 / 日柱一句话 ──
+    dm_line = str(ft.get("day_master_line") or "").strip()
+    if dm_line:
+        draw.text((pad, int(64 * s)),
+                  _ellipsis_text(draw, dm_line, f_small, w - pad * 2), fill=0, font=f_small)
+
+    # ── 大运（走哪一运）+ 起运 ──
+    cur = data.get("current_dayun") or {}
+    y = int(79 * s)
+    draw.text((label_x, y + int(2 * s)), "大运", fill=0, font=f_small)
+    cur_t = (f"{cur.get('ganzhi', '--')} {cur.get('from', '')}–{cur.get('to', '')} "
+             f"{cur.get('shishen', '')}").strip() if cur else "—"
+    draw.text((val_x, y), cur_t, fill=0, font=f_val)
+    yun = data.get("yun") or {}
+    start_t = f"起运 {yun.get('start_text', '')}".strip()
+    if yun:
+        draw.text((w - pad - _text_w(draw, start_t, f_small), y + int(3 * s)), start_t,
+                  fill=0, font=f_small)
+
+    # ── 流年（目标年干支 / 虚岁 / 十神）──
+    ln = data.get("liunian") or {}
+    y = int(96 * s)
+    draw.text((label_x, y + int(2 * s)), "流年", fill=0, font=f_small)
+    ln_main = (f"{ln.get('year', year)} {ln.get('ganzhi', '')} · 虚岁{ln.get('age', '')}"
+               f" · {ln.get('shishen', '')}坐{ln.get('zhi_shishen', '')}") if ln else f"{year} 流年"
+    draw.text((val_x, y), _ellipsis_text(draw, ln_main, f_val, w - pad - val_x),
+              fill=0, font=f_val)
+
+    # ── 流年解读（两行）──
+    tip_lines = [str(x).strip() for x in (ft.get("liunian_lines") or []) if str(x).strip()]
+    y = int(113 * s)
+    for line in tip_lines[:2]:
+        draw.text((pad, y), _ellipsis_text(draw, line, f_small, w - pad * 2),
+                  fill=0, font=f_small)
+        y += int(13 * s)
+
+    # ── 运势曲线 ──
+    vals = [int(scores.get(k, 66)) for k, _lbl in _FATE_DIM_KEYS] if scores else []
+    if vals:
+        draw.line([(pad, int(141 * s)), (w - pad, int(141 * s))], fill=0, width=1)
+        chart_y = int(145 * s)
+        draw.text((pad, chart_y), f"{year} 运势曲线", fill=0, font=f_title)
+        total = ft.get("total")
+        if total is not None:
+            badge_t = f"综合 {total} 分"
+            bw = _text_w(draw, badge_t, f_val) + int(14 * s)
+            bh = int(17 * s)
+            bx1 = w - pad
+            bx0 = bx1 - bw
+            by = chart_y - int(2 * s)
+            draw.rectangle([bx0, by, bx1, by + bh], fill=accent, outline=None)
+            draw.text((bx0 + int(7 * s), by + int(2 * s)), badge_t, fill=1, font=f_val)
+            level = str(ft.get("level") or "")
+            if level:
+                lw = _text_w(draw, level, f_small)
+                lx = bx0 - int(8 * s) - lw
+                if lx > pad + _text_w(draw, f"{year} 运势曲线", f_title) + int(6 * s):
+                    draw.text((lx, chart_y + int(2 * s)), level, fill=0, font=f_small)
+
+        plot_top = int(172 * s)
+        plot_bottom = int(246 * s)
+        axis_x = pad + int(21 * s)
+        plot_left = axis_x + int(10 * s)
+        plot_right = w - pad - int(4 * s)
+        # 纵轴上下留白：max 上方至少再空 10 分，min 下方至少空 10 分，避免点贴边
+        vmin = max(30, (min(vals) - 10) // 10 * 10)
+        vmax = min(100, ((max(vals) + 10) // 10) * 10)
+        if vmax - vmin < 30:
+            vmax = min(100, vmin + 30)
+            if vmax - vmin < 30:
+                vmin = max(20, vmax - 30)
+        span = max(1, vmax - vmin)
+
+        def y_of(v: float) -> float:
+            return plot_bottom - (v - vmin) / span * (plot_bottom - plot_top)
+
+        def dotted_h(yy: float) -> None:
+            x = axis_x + int(3 * s)
+            step = max(3, int(6 * s))
+            while x < plot_right:
+                draw.line([(x, yy), (min(x + max(1, int(3 * s)), plot_right), yy)],
+                          fill=0, width=1)
+                x += step
+
+        # 网格 + 纵轴刻度
+        mid_v = vmin + span // 2
+        for v in (vmax, mid_v):
+            yy = round(y_of(v))
+            dotted_h(yy)
+            t = str(int(v))
+            draw.text((axis_x - int(4 * s) - _text_w(draw, t, f_tiny), yy - int(4 * s)),
+                      t, fill=0, font=f_tiny)
+        t = str(int(vmin))
+        draw.text((axis_x - int(4 * s) - _text_w(draw, t, f_tiny),
+                   plot_bottom - int(5 * s)), t, fill=0, font=f_tiny)
+        draw.line([(axis_x, plot_top - int(2 * s)), (axis_x, plot_bottom)], fill=0, width=1)
+        draw.line([(axis_x, plot_bottom), (plot_right, plot_bottom)], fill=0, width=1)
+
+        n = len(vals)
+        xs = [plot_left + (i + 0.5) * (plot_right - plot_left) / n for i in range(n)]
+        pts = [(xs[i], y_of(vals[i])) for i in range(n)]
+        curve = [(round(x), round(y)) for x, y in _catmull_rom(pts)]
+        draw.line(curve, fill=0, width=max(1, int(round(1.6 * s))))
+
+        r = max(2, int(3 * s))
+        for i, (px, py) in enumerate(pts):
+            px, py = round(px), round(py)
+            draw.ellipse([px - r, py - r, px + r, py + r], fill=accent)
+            if r >= 3:
+                draw.ellipse([px - 1, py - 1, px + 1, py + 1], fill=1)
+            # 分值标在点上方
+            vt = str(vals[i])
+            vy = py - int(15 * s)
+            if vy < int(163 * s):
+                vy = py + int(6 * s)
+            vw = _text_w(draw, vt, f_val)
+            draw.text((px - vw / 2, vy), vt, fill=0, font=f_val)
+            # 维度名标在横轴下方
+            lbl = _FATE_DIM_KEYS[i][1]
+            lw = _text_w(draw, lbl, f_small)
+            draw.text((xs[i] - lw / 2, plot_bottom + int(4 * s)), lbl, fill=0, font=f_small)
+
+    draw.text((pad, int(h - 14 * s)),
+              "传统民俗文化 · 评分依十神生克规则推算，仅供文化体验",
+              fill=0, font=f_tiny)
+    return img
+
+
+# ── 传统文化 · 八字流运 / 紫微流运（B 屏四色）─────────────────────
+# A 屏放体（四柱 / 紫微十二宫），B 屏放同体系的运势轨道：八字→大运·流年·流月，
+# 紫微→大限·流年·四化。两块屏读的是同一次 fate.compute()，体系不会串。
+def _fate_palette(colors: int):
+    """返回 (fg, red, yellow, on_dark)。三色没有黄色，黑白屏红也退化为黑。"""
+    if colors >= 4:
+        return 0, 3, 2, 1
+    if colors == 3:
+        return 0, 3, None, 1
+    return 0, 0, None, 1
+
+
+def _fate_highlight(colors: int, red: int, yellow: Optional[int], warm: bool = True):
+    """高亮块的 (底色, 字色)。四色优先黄底黑字，三色红底白字，黑白反白。"""
+    if warm and yellow is not None:
+        return yellow, 0
+    if colors >= 3:
+        return red, 1
+    return 0, 1
+
+
+def _fate_chip(draw, x: float, y: float, text: str, font, fill: int, fg: int,
+               outline: Optional[int] = None, pad_x: float = 4,
+               box_h: Optional[float] = None):
+    """画一枚小标签，返回右边界。"""
+    tw = _text_w(draw, text, font)
+    bh = box_h if box_h is not None else (font.size + 5)
+    x1 = x + tw + pad_x * 2
+    if fill is None:
+        draw.rectangle([x, y, x1, y + bh], outline=outline if outline is not None else fg, width=1)
+    else:
+        draw.rectangle([x, y, x1, y + bh], fill=fill,
+                       outline=outline, width=1 if outline is not None else 0)
+    draw.text((x + pad_x, y + (bh - font.size) / 2 - 1), text, fill=fg, font=font)
+    return x1
+
+
+def _render_fate_bazi_yun(data: dict, w: int, h: int, colors: int = 4,
+                          battery: Optional[int] = None, mac: str = "") -> Image.Image:
+    """B 屏：八字流运 —— 大运九步 + 该大运十年流年 + 目标年十二流月（参考排盘 App 的流运页）。"""
+    img = _new_canvas(w, h, colors)
+    draw = ImageDraw.Draw(img)
+    s = scale_of(w)
+    fg, red, yellow, on_dark = _fate_palette(colors)
+    if not data.get("ok"):
+        _fate_empty(draw, w, h, s, str(data.get("reason") or "排盘失败"))
+        return img
+
+    pad = int(12 * s)
+    f_title = _load_cjk(max(13, int(16 * s)), bold=True)
+    f_meta = _load_cjk(max(8, int(10 * s)))
+    f_label = _load_cjk(max(8, int(9 * s)), bold=True)
+    f_gz = _load_cjk(max(10, int(12 * s)), bold=True)
+    f_gz_b = _load_cjk(max(11, int(14 * s)), bold=True)
+    f_tiny = _load_cjk(max(6, int(8 * s)))
+    f_tiny_b = _load_cjk(max(6, int(8 * s)), bold=True)
+
+    # 标题栏：色条 + 标题 + 右侧目标流年
+    bar = yellow if yellow is not None else (red if colors >= 3 else fg)
+    draw.rectangle([pad, int(9 * s), pad + int(4 * s), int(29 * s)], fill=bar)
+    draw.text((pad + int(10 * s), int(7 * s)), "八字流运", fill=fg, font=f_title)
+    ln = data.get("liunian") or {}
+    if ln:
+        right = f"{ln.get('year', '')} {ln.get('ganzhi', '')} · 虚岁{ln.get('age', '')}"
+    else:
+        right = f"{data.get('focus_year', '')} 流年"
+    draw.text((w - pad - _text_w(draw, right, f_meta), int(11 * s)), right,
+              fill=fg, font=f_meta)
+    draw.line([(pad, int(36 * s)), (w - pad, int(36 * s))], fill=fg, width=1)
+
+    def center_text(text: str, cx: float, y: float, font, fill: int = 0):
+        draw.text((cx - _text_w(draw, text, font) / 2, y), text, fill=fill, font=font)
+
+    def section_chip(y: float, text: str, warm: bool):
+        if warm and yellow is not None:
+            fill, fgc = yellow, 0
+        elif colors >= 3:
+            fill, fgc = red, 1
+        else:
+            fill, fgc = fg, 1
+        _fate_chip(draw, pad, y, text, f_label, fill, fgc,
+                   pad_x=int(4 * s), box_h=int(15 * s))
+
+    # ── 大运：九步横排，当前大运黄底 ──
+    section_chip(int(42 * s), "大运", True)
+    cur_dy = data.get("current_dayun") or {}
+    dayun = data.get("dayun") or []
+    gap = max(1, int(2 * s))
+    n = max(1, len(dayun))
+    bw = (w - pad * 2 - gap * (n - 1)) / n
+    by, bh = int(60 * s), int(38 * s)
+    hi_fill, hi_fg = _fate_highlight(colors, red, yellow)
+    for i, item in enumerate(dayun):
+        x0 = pad + i * (bw + gap)
+        x1 = x0 + bw
+        active = cur_dy and item.get("index") == cur_dy.get("index")
+        if active:
+            draw.rectangle([x0, by, x1, by + bh], fill=hi_fill)
+            tc = hi_fg
+        else:
+            draw.rectangle([x0, by, x1, by + bh], outline=fg, width=1)
+            tc = fg
+        cx = (x0 + x1) / 2
+        center_text(item.get("ganzhi", ""), cx, by + int(4 * s),
+                    f_gz_b if active else f_gz, tc)
+        center_text(str(item.get("from", "")), cx, by + int(24 * s), f_tiny, tc)
+
+    # ── 流年：当前大运十年，目标年红底 ──
+    section_chip(int(106 * s), "流年", False)
+    years = data.get("liunian_list") or []
+    if not years and ln:
+        years = [ln]
+    gap_y = max(1, int(2 * s))
+    ny = max(1, len(years))
+    yw = (w - pad * 2 - gap_y * (ny - 1)) / ny
+    yy, yh = int(124 * s), int(42 * s)
+    sel_fill, sel_fg = _fate_highlight(colors, red, yellow, warm=False)
+    for i, row in enumerate(years):
+        x0 = pad + i * (yw + gap_y)
+        x1 = x0 + yw
+        sel = bool(row.get("year") == (ln.get("year") if ln else None))
+        if sel:
+            draw.rectangle([x0, yy, x1, yy + yh], fill=sel_fill)
+            tc = sel_fg
+        else:
+            draw.rectangle([x0, yy, x1, yy + yh], outline=fg, width=1)
+            tc = fg
+        cx = (x0 + x1) / 2
+        center_text(str(row.get("year", "")), cx, yy + int(2 * s), f_tiny, tc)
+        center_text(row.get("ganzhi", ""), cx, yy + int(13 * s),
+                    f_gz_b if sel else f_gz, tc)
+        center_text(f"{row.get('age', '')}岁", cx, yy + int(30 * s), f_tiny, tc)
+
+    # ── 流月：立春起十二个月，当前月黄底 ──
+    section_chip(int(174 * s), "流月", True)
+    months = data.get("liuyue") or []
+    nm = max(1, len(months))
+    mw = (w - pad * 2 - gap * (nm - 1)) / nm
+    my, mh = int(192 * s), int(54 * s)
+    for i, row in enumerate(months):
+        x0 = pad + i * (mw + gap)
+        x1 = x0 + mw
+        cur = bool(row.get("current"))
+        if cur:
+            draw.rectangle([x0, my, x1, my + mh], fill=hi_fill)
+            tc = hi_fg
+        else:
+            draw.rectangle([x0, my, x1, my + mh], outline=fg, width=1)
+            tc = fg
+        cx = (x0 + x1) / 2
+        center_text(row.get("ganzhi", ""), cx, my + int(4 * s),
+                    f_gz_b if cur else f_gz, tc)
+        center_text(row.get("jie", ""), cx, my + int(25 * s), f_tiny, tc)
+        center_text(row.get("start_label", ""), cx, my + int(37 * s), f_tiny, tc)
+
+    # 页脚
+    draw.line([(pad, int(260 * s)), (w - pad, int(260 * s))], fill=fg, width=1)
+    yun = (data.get("yun") or {}).get("start_solar", "")
+    left = f"起运 {yun} · 立春换年" if yun else "立春换年"
+    draw.text((pad, int(266 * s)), left, fill=fg, font=f_tiny)
+    note = "传统民俗文化 · 仅供文化体验"
+    draw.text((w - pad - _text_w(draw, note, f_tiny), int(266 * s)), note,
+              fill=fg, font=f_tiny)
+    return img
+
+
+def _render_fate_ziwei_yun(data: dict, w: int, h: int, colors: int = 4,
+                           battery: Optional[int] = None, mac: str = "") -> Image.Image:
+    """B 屏：紫微流运 —— 十二大限 + 十年流年 + 当前大限/流年四化。"""
+    img = _new_canvas(w, h, colors)
+    draw = ImageDraw.Draw(img)
+    s = scale_of(w)
+    fg, red, yellow, on_dark = _fate_palette(colors)
+    zw = data.get("ziwei") or {}
+    if not data.get("ok") or not zw or not zw.get("decadals"):
+        return _render_fate_sign(data, w, h, colors)
+
+    pad = int(12 * s)
+    f_title = _load_cjk(max(13, int(16 * s)), bold=True)
+    f_meta = _load_cjk(max(8, int(10 * s)))
+    f_label = _load_cjk(max(8, int(9 * s)), bold=True)
+    f_gz = _load_cjk(max(10, int(12 * s)), bold=True)
+    f_gz_b = _load_cjk(max(11, int(14 * s)), bold=True)
+    f_tiny = _load_cjk(max(6, int(8 * s)))
+    f_chip = _load_cjk(max(7, int(9 * s)), bold=True)
+
+    def center_text(text: str, cx: float, y: float, font, fill: int = 0):
+        draw.text((cx - _text_w(draw, text, font) / 2, y), text, fill=fill, font=font)
+
+    bar = yellow if yellow is not None else (red if colors >= 3 else fg)
+    draw.rectangle([pad, int(9 * s), pad + int(4 * s), int(29 * s)], fill=bar)
+    draw.text((pad + int(10 * s), int(7 * s)), "紫微流运", fill=fg, font=f_title)
+    fy = zw.get("focus_yearly") or {}
+    right = " · ".join(x for x in [
+        str(zw.get("five_elements") or ""),
+        f"{fy.get('year', '')} {fy.get('ganzhi', '')}" if fy else "",
+        f"虚岁{fy.get('age', '')}" if fy else "",
+    ] if x)
+    draw.text((w - pad - _text_w(draw, right, f_meta), int(11 * s)), right,
+              fill=fg, font=f_meta)
+    draw.line([(pad, int(36 * s)), (w - pad, int(36 * s))], fill=fg, width=1)
+
+    hi_fill, hi_fg = _fate_highlight(colors, red, yellow)
+    sel_fill, sel_fg = _fate_highlight(colors, red, yellow, warm=False)
+
+    def section_chip(y: float, text: str, warm: bool):
+        if warm and yellow is not None:
+            fill, fgc = yellow, 0
+        elif colors >= 3:
+            fill, fgc = red, 1
+        else:
+            fill, fgc = fg, 1
+        _fate_chip(draw, pad, y, text, f_label, fill, fgc,
+                   pad_x=int(4 * s), box_h=int(15 * s))
+
+    # ── 大限：十步横排（取百岁内），当前大限黄底 ──
+    section_chip(int(42 * s), "大限", True)
+    decadals = [d for d in (zw.get("decadals") or []) if int(d.get("age_from", 0)) <= 100]
+    gap = max(1, int(2 * s))
+    nd = max(1, len(decadals))
+    dw = (w - pad * 2 - gap * (nd - 1)) / nd
+    dy, dh = int(60 * s), int(42 * s)
+    for i, d in enumerate(decadals):
+        x0 = pad + i * (dw + gap)
+        x1 = x0 + dw
+        active = bool(d.get("is_current"))
+        if active:
+            draw.rectangle([x0, dy, x1, dy + dh], fill=hi_fill)
+            tc = hi_fg
+        else:
+            draw.rectangle([x0, dy, x1, dy + dh], outline=fg, width=1)
+            tc = fg
+        cx = (x0 + x1) / 2
+        center_text(f"{d.get('age_from', '')}-{d.get('age_to', '')}", cx,
+                    dy + int(2 * s), f_tiny, tc)
+        center_text(d.get("ganzhi", ""), cx, dy + int(14 * s),
+                    f_gz_b if active else f_gz, tc)
+        center_text(d.get("palace", ""), cx, dy + int(31 * s), f_tiny, tc)
+
+    # ── 流年：十年横排，目标年红底 ──
+    section_chip(int(106 * s), "流年", False)
+    years = zw.get("yearly_list") or []
+    ny = max(1, len(years))
+    yw = (w - pad * 2 - gap * (ny - 1)) / ny
+    yy, yh = int(124 * s), int(42 * s)
+    for i, row in enumerate(years):
+        x0 = pad + i * (yw + gap)
+        x1 = x0 + yw
+        sel = bool(row.get("is_focus"))
+        if sel:
+            draw.rectangle([x0, yy, x1, yy + yh], fill=sel_fill)
+            tc = sel_fg
+        else:
+            draw.rectangle([x0, yy, x1, yy + yh], outline=fg, width=1)
+            tc = fg
+        cx = (x0 + x1) / 2
+        center_text(str(row.get("year", "")), cx, yy + int(2 * s), f_tiny, tc)
+        center_text(row.get("ganzhi", ""), cx, yy + int(14 * s),
+                    f_gz_b if sel else f_gz, tc)
+        center_text(row.get("soul_palace", ""), cx, yy + int(31 * s), f_tiny, tc)
+
+    # ── 摘要区：当前大限 / 流年命宫 / 流年四化 / 大限四化 ──
+    box_y0, box_y1 = int(174 * s), int(252 * s)
+    draw.rectangle([pad, box_y0, w - pad, box_y1], outline=fg, width=1)
+    ip = int(8 * s)
+    chip_h = int(15 * s)
+
+    def mini_chip(x: float, y: float, fill: Optional[int], fg_c: int, text: str,
+                  outline: Optional[int] = None) -> float:
+        return _fate_chip(draw, x, y, text, f_chip, fill,
+                          fg_c, outline=outline, pad_x=int(3 * s), box_h=chip_h)
+
+    # 第一行：大限（黄） + 流年（红）
+    y = box_y0 + int(6 * s)
+    cur_d = zw.get("current_decadal") or {}
+    x = pad + ip
+    fill, fgc = (yellow, 0) if yellow is not None else ((red, 1) if colors >= 3 else (fg, 1))
+    x = mini_chip(x, y, fill, fgc, "大限") + int(4 * s)
+    d_txt = (f"{cur_d.get('ganzhi', '--')} {cur_d.get('palace', '')} "
+             f"{cur_d.get('age_from', '')}-{cur_d.get('age_to', '')}岁") if cur_d else "暂无大限"
+    draw.text((x, y + int(2 * s)), d_txt, fill=fg, font=f_meta)
+    rx = w - pad - ip - int(150 * s)
+    sel_f, sel_c = (red, 1) if colors >= 3 else (0, 1)
+    x2 = mini_chip(rx, y, sel_f, sel_c, "流年") + int(4 * s)
+    y_txt = f"{fy.get('ganzhi', '--')} {fy.get('soul_palace', '')}" if fy else "--"
+    draw.text((x2, y + int(2 * s)), y_txt, fill=fg, font=f_meta)
+
+    # 四化行：禄权黄、科黑框、忌红
+    def mut_chips(y: float, label: str, names: list):
+        nonlocal x
+        x = pad + ip
+        draw.text((x, y + int(3 * s)), label, fill=fg, font=f_tiny)
+        x += _text_w(draw, label, f_tiny) + int(6 * s)
+        tags = ["禄", "权", "科", "忌"]
+        for i, star in enumerate((names or [])[:4]):
+            tag = tags[i]
+            text = f"{tag} {star}"
+            if i == 3:
+                if colors >= 3:
+                    x = mini_chip(x, y, red, 1, text) + int(4 * s)
+                else:
+                    x = mini_chip(x, y, 0, 1, text) + int(4 * s)
+            elif i in (0, 1) and yellow is not None:
+                x = mini_chip(x, y, yellow, 0, text) + int(4 * s)
+            elif i in (0, 1) and colors >= 3:
+                x = mini_chip(x, y, red, 1, text) + int(4 * s)
+            else:
+                x = mini_chip(x, y, None, fg, text, outline=fg) + int(4 * s)
+
+    mut_chips(box_y0 + int(27 * s), "流年四化", (fy.get("mutagens") or []))
+    mut_chips(box_y0 + int(49 * s), "大限四化", (zw.get("decadal_mutagens") or []))
+
+    note = "传统民俗文化 · 仅供文化体验"
+    draw.text((w - pad - _text_w(draw, note, f_tiny), int(260 * s)), note,
+              fill=fg, font=f_tiny)
+    return img
+
+
+def _fate_b_resolve(a_mode: str, b_mode: str) -> str:
+    """按 A 屏所选体系归一化 B 屏版式。
+
+    现默认配对：A「星座摘要 + 流年运势曲线」(fate-sign) → B「四柱八字命盘」(fate-bazi)。
+    紫微体系仍是 A 紫微十二宫 → B 紫微流运 / 十二宫；A 选四柱八字时 B 仍可放
+    八字流运或星座摘要。旧配对 A=四柱八字 + B=星座摘要 会在渲染入口先对调。
+    """
+    a = str(a_mode or "fate-sign")
+    b = str(b_mode or "")
+    if a in ("fate-ziwei", "ziwei"):
+        if b == "fate-sign":
+            return "fate-sign"
+        if b == "ziwei":
+            return "ziwei"
+        return "fate-ziwei-yun"
+    if a == "fate-sign":
+        if b in ("fate-bazi-yun", "bazi-yun"):
+            return "fate-bazi-yun"
+        return "fate-bazi"
+    if b == "fate-sign":
+        return "fate-sign"
+    if b in ("fate-bazi", "bazi"):
+        return "fate-bazi"
+    return "fate-bazi-yun"
+
+
+def _render_fate_b_screen(data: dict, a_mode: str, b_mode: str, w: int, h: int,
+                          colors: int = 4, battery: Optional[int] = None,
+                          mac: str = "") -> Image.Image:
+    resolved = _fate_b_resolve(a_mode, b_mode)
+    if resolved == "fate-bazi":
+        return _render_fate_bazi(data, w, h, colors, battery=battery, mac=mac)
+    if resolved == "fate-sign":
+        return _render_fate_sign(data, w, h, colors, battery=battery, mac=mac)
+    if resolved == "ziwei":
+        return _render_fate_ziwei(data, w, h, colors)
+    if resolved == "fate-ziwei-yun":
+        return _render_fate_ziwei_yun(data, w, h, colors, battery=battery, mac=mac)
+    return _render_fate_bazi_yun(data, w, h, colors, battery=battery, mac=mac)
+
+
 def _render_dual_screen_inner(mac: str, screen: str, w: int, h: int, colors: int,
                               dual_config: Optional[dict],
                               battery: Optional[int] = None) -> Image.Image:
@@ -1833,7 +2754,25 @@ def _render_dual_screen_inner(mac: str, screen: str, w: int, h: int, colors: int
             # 场景。绑定后内容为空时，「小悟今日」只会显示「今天没有安排」，信息量
             # 远不如引导页；后台仍可把 a.mode 显式设成 xiaowu-today 换回日常首页。
             # B 屏默认仍是 weather（见下方 b_mode），天气不动。
-            mode = str(a_cfg.get("mode") or ("welcome" if scene_key == "system" else "notes"))
+            mode = str(a_cfg.get("mode") or ("welcome" if scene_key == "system"
+                                             else "fate-sign" if scene_key == "fate"
+                                             else "notes"))
+            # 传统文化 · 命理：A 屏默认「星座摘要 + 流年运势曲线」，B 屏放四柱命盘；
+            # 也保留 A 切紫微十二宫 / 四柱八字旧版式的入口。
+            if scene_key == "fate" or mode in ("fate-bazi", "bazi", "fate-ziwei",
+                                               "ziwei", "fate-sign", "fate-year"):
+                fate_data = _fate_data(cfg_root, mac)
+                # 12-15 内容对调：旧配对 A=四柱八字 + B=星座摘要 → 渲染为 A=摘要、B=命盘
+                b_saved = str((scene_cfg.get("b") or {}).get("mode") or "")
+                if scene_key == "fate" and mode in ("fate-bazi", "bazi") and b_saved == "fate-sign":
+                    mode = "fate-sign"
+                if mode in ("fate-ziwei", "ziwei"):
+                    return _render_fate_ziwei(fate_data, w, h, colors)
+                if mode in ("fate-sign",):
+                    return _render_fate_sign(fate_data, w, h, colors,
+                                             battery=battery, mac=mac)
+                return _render_fate_bazi(fate_data, w, h, colors,
+                                         battery=battery, mac=mac)
             # 系统场景 A 屏：欢迎页（品牌 + 唤醒方式 + 配置入口），不依赖任何内容数据。
             if mode == "welcome":
                 return _render_welcome(w, h, colors, battery=battery, mac=mac)
@@ -1892,6 +2831,13 @@ def _render_dual_screen_inner(mac: str, screen: str, w: int, h: int, colors: int
                                                     colors=colors)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("[FINANCE] A screen fallback: %s", exc)
+            # 微信读书：A 屏阅读数据卡片（本周统计+在读进度+热门划线；失败自动降级）
+            if mode == "weread":
+                try:
+                    from . import weread as _weread
+                    return _weread.render_a_screen(a_cfg, cfg_root, w, h, mac=mac)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[WEREAD] A screen fallback: %s", exc)
             if scene_key in ("family", "health", "finance", "office", "custom") and mode not in ("notes", "homework", "reading", "album"):
                 modules = a_cfg.get("modules") or []
                 footer = ""
@@ -1920,7 +2866,22 @@ def _render_dual_screen_inner(mac: str, screen: str, w: int, h: int, colors: int
         scene_cfg = (cfg_root.get("config") or {}).get(scene_key) or {}
         b_cfg = scene_cfg.get("b") or {}
         # 未配置设备的出厂默认：系统场景 B 屏展示天气（A 屏是欢迎页引导去后台配置）。
-        b_mode = str(b_cfg.get("mode") or ("weather" if scene_key in ("system", "study") else "family" if scene_key == "family" else "health-plan" if scene_key == "health" else "finance-trend" if scene_key == "finance" else "office"))
+        b_mode = str(b_cfg.get("mode") or ("weather" if scene_key in ("system", "study") else "family" if scene_key == "family" else "health-plan" if scene_key == "health" else "finance-trend" if scene_key == "finance" else "fate-bazi" if scene_key == "fate" else "office"))
+        # 传统文化 · 命理：B 屏与 A 屏同一体系、内容对调 —— A 摘要+曲线 → B 四柱命盘，
+        # A 紫微斗数 → B 大限/流年/四化，A 四柱 → B 八字流运（旧版式）。
+        if scene_key == "fate":
+            fate_data = _fate_data(cfg_root, mac)
+            a_mode = str((scene_cfg.get("a") or {}).get("mode") or "fate-sign")
+            b_saved = str(b_cfg.get("mode") or "")
+            if b_saved:
+                b_eff = b_saved
+            else:
+                b_eff = "fate-bazi" if a_mode in ("fate-sign",) else "fate-bazi-yun"
+            # 旧配对 A=四柱八字 + B=星座摘要 → 对调成 A=摘要、B=命盘
+            if a_mode in ("fate-bazi", "bazi") and b_eff == "fate-sign":
+                a_mode, b_eff = "fate-sign", "fate-bazi"
+            return _render_fate_b_screen(fate_data, a_mode, b_eff, w, h, colors,
+                                         battery=battery, mac=mac)
         if b_mode == "published-app":
             return _render_published_app(b_cfg, w, h, colors, screen="B")
         if b_mode == "pomodoro":
