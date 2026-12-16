@@ -374,7 +374,7 @@ def _factory_system_config(mac: str) -> dict[str, Any]:
                 },
                 "b": {
                     "mode": "weather", "title": "本地天气",
-                    "source": "和风天气（按城市）", "refresh": "每 30 分钟",
+                    "source": "实时天气（按城市）", "refresh": "每 30 分钟",
                     "modules": ["实时天气", "三日预报", "日出日落", "生活提示"],
                 },
             }
@@ -675,7 +675,7 @@ async def lightacade_live_ticket() -> dict[str, Any]:
 # 否则会因路由注册顺序覆盖固件真正需要的实现，导致空 persona 请求 404。
 
 
-# ——— 天气预览（演示数据，方便配置界面查看效果）———
+# ——— 天气（节气/农历计算 + 实时天气预览）———
 _SOLAR_TERMS_21C: list[tuple[str, float]] = [
     # 21 世纪寿星公式 C 值，按 (小寒, 大寒, 立春, ...) 排列，每年 1-12 月各两个
     ("小寒", 5.4055), ("大寒", 20.12), ("立春", 3.87), ("雨水", 18.73),
@@ -821,53 +821,289 @@ def _lunar_date_info(now: datetime) -> dict[str, str]:
     }
 
 
-def _weather_payload(city: str) -> dict[str, Any]:
-    """天气预览数据。当前为演示数据，接入真实天气源时只需替换本函数。
+# ——— 天气数据（Open-Meteo 免费接口，无需密钥；按城市查坐标后取实况与 4 日预报）———
+_WEATHER_CACHE_TTL = 600.0  # 10 分钟，与设备 30 分钟刷新间隔匹配
+_WEATHER_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_WEATHER_COORDS_CACHE: dict[str, tuple[float, float]] = {}
 
-    与设备解耦：预览只依赖城市，不需要先绑定/选中设备。
-    """
-    now = datetime.now(UTC).astimezone()
-    # 尾号限行（通用工作日规则，可按城市扩展）：周一 1/6 ... 周五 5/0，周末不限行
-    _PLATE_LIMITS = [["1", "6"], ["2", "7"], ["3", "8"], ["4", "9"], ["5", "0"]]
+# 常用城市兜底坐标（Geocoding 失败或离线时仍能取到天气；也避免每次请求都查坐标）
+_CITY_COORDS: dict[str, tuple[float, float]] = {
+    "北京": (39.9042, 116.4074), "上海": (31.2304, 121.4737), "广州": (23.1291, 113.2644),
+    "深圳": (22.5431, 114.0579), "杭州": (30.2741, 120.1551), "成都": (30.5728, 104.0668),
+    "双流": (30.5745, 103.9236), "重庆": (29.5630, 106.5516), "武汉": (30.5928, 114.3055),
+    "西安": (34.3416, 108.9398), "南京": (32.0603, 118.7969), "苏州": (31.2989, 120.5853),
+    "天津": (39.0842, 117.2009), "长沙": (28.2282, 112.9388), "郑州": (34.7466, 113.6253),
+    "青岛": (36.0671, 120.3826), "厦门": (24.4798, 118.0894), "昆明": (25.0389, 102.7183),
+    "贵阳": (26.6470, 106.6302), "福州": (26.0745, 119.2965), "合肥": (31.8206, 117.2272),
+    "济南": (36.6512, 117.1201), "沈阳": (41.8057, 123.4315), "哈尔滨": (45.8038, 126.5350),
+    "长春": (43.8171, 125.3235), "石家庄": (38.0428, 114.5149), "太原": (37.8706, 112.5489),
+    "南昌": (28.6820, 115.8579), "南宁": (22.8170, 108.3665), "海口": (20.0440, 110.1999),
+    "兰州": (36.0611, 103.8343), "乌鲁木齐": (43.8256, 87.6168), "呼和浩特": (40.8424, 111.7490),
+    "银川": (38.4872, 106.2309), "西宁": (36.6171, 101.7782), "拉萨": (29.6520, 91.1721),
+    "三亚": (18.2528, 109.5119), "宁波": (29.8683, 121.5440), "无锡": (31.4912, 120.3119),
+    "温州": (27.9938, 120.6994), "珠海": (22.2707, 113.5767), "佛山": (23.0218, 113.1219),
+    "东莞": (23.0207, 113.7518), "泉州": (24.8741, 118.6757), "烟台": (37.4638, 121.4479),
+    "大连": (38.9140, 121.6147), "徐州": (34.2058, 117.2841), "常州": (31.8107, 119.9741),
+    "南通": (31.9802, 120.8943), "扬州": (32.3942, 119.4129), "绍兴": (30.0303, 120.5802),
+    "嘉兴": (30.7461, 120.7555), "金华": (29.0794, 119.6475), "绵阳": (31.4675, 104.6796),
+    "德阳": (31.1270, 104.3979), "乐山": (29.5521, 103.7656), "眉山": (30.0754, 103.8485),
+    "资阳": (30.1289, 104.6417), "雅安": (29.9805, 103.0133), "宜宾": (28.7518, 104.6417),
+    "泸州": (28.8718, 105.4429), "南充": (30.8373, 106.1100), "达州": (31.2096, 107.4680),
+}
+
+# WMO weather code → 中文描述（与 render._weather_kind 的「雨 / 晴 / 云」关键字兼容）
+_WMO_WEATHER_DESC: dict[int, str] = {
+    0: "晴", 1: "晴间多云", 2: "多云", 3: "阴",
+    45: "雾", 48: "雾凇",
+    51: "小雨", 53: "中雨", 55: "大雨", 56: "冻雨", 57: "冻雨",
+    61: "小雨", 63: "中雨", 65: "大雨", 66: "冻雨", 67: "冻雨",
+    71: "小雪", 73: "中雪", 75: "大雪", 77: "米雪",
+    80: "阵雨", 81: "阵雨", 82: "暴雨", 85: "阵雪", 86: "阵雪",
+    95: "雷阵雨", 96: "雷阵雨", 99: "雷阵雨",
+}
+_WIND_DIRS_ZH = ("北风", "东北风", "东风", "东南风", "南风", "西南风", "西风", "西北风")
+_PLATE_LIMITS = (("1", "6"), ("2", "7"), ("3", "8"), ("4", "9"), ("5", "0"))
+
+
+def _weather_plate_limit(now: datetime) -> str:
     weekday = now.weekday()
-    plate_limit = " / ".join(_PLATE_LIMITS[weekday]) if weekday < 5 else "不限行"
+    return " / ".join(_PLATE_LIMITS[weekday]) if weekday < 5 else "不限行"
+
+
+def _weather_desc(code: Any, temp: float | None = None) -> str:
+    try:
+        c = int(code)
+    except (TypeError, ValueError):
+        return "多云"
+    desc = _WMO_WEATHER_DESC.get(c, "多云")
+    # 气温明显高于冰点时，把数值模式报出的雪类代码降级成雨，避免成都 8℃ 显示「阵雪」
+    if temp is not None and temp > 1.5 and c in (71, 73, 75, 77, 85, 86):
+        return "阵雨" if c in (85, 86) else "小雨"
+    return desc
+
+
+def _weather_wind_dir(deg: Any) -> str:
+    try:
+        d = float(deg) % 360
+    except (TypeError, ValueError):
+        return ""
+    return _WIND_DIRS_ZH[int((d + 22.5) % 360 // 45)]
+
+
+def _weather_wind_level(kmh: Any) -> str:
+    """Open-Meteo 默认风速 km/h → 蒲福风力等级（0-12 级）。"""
+    try:
+        speed = float(kmh)
+    except (TypeError, ValueError):
+        return ""
+    thresholds = (1, 6, 12, 20, 29, 39, 50, 62, 75, 89, 103, 118)
+    for level, upper in enumerate(thresholds):
+        if speed < upper:
+            return f"{level}级"
+    return "12级"
+
+
+def _weather_advice(desc: str, low: float | None, high: float | None, wind_level: str) -> str:
+    tips: list[str] = []
+    if any(k in desc for k in ("雨", "雪", "雷")):
+        tips.append("有降水，出门记得带伞")
+    if low is not None and low <= 5:
+        tips.append("气温偏低，注意添衣保暖")
+    if high is not None and high >= 33:
+        tips.append("天气炎热，注意防暑补水")
+    try:
+        level_num = int(re.sub(r"\D", "", wind_level) or 0)
+    except ValueError:
+        level_num = 0
+    if level_num >= 5:
+        tips.append("风力较大，外出注意安全")
+    if not tips:
+        tips.append("天气平稳，适合出行")
+    return "，".join(tips) + "。"
+
+
+def _weather_http_json(url: str, timeout: float = 6.0) -> dict[str, Any] | None:
+    req = urllib.request.Request(url, headers={"User-Agent": "xiaowu-ai-weather/1.0", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - 固定 https 数据源
+            if getattr(resp, "status", 200) != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+            return data if isinstance(data, dict) else None
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[WEATHER] request failed %s: %s", url.split("?")[0], exc)
+        return None
+
+
+def _weather_coords(city: str) -> tuple[float, float] | None:
+    name = city.strip()
+    if not name:
+        return _CITY_COORDS["杭州"]
+    short = re.sub(r"(特别行政区|自治州|自治县|地区|盟|市|区|县)$", "", name) or name
+    for key in (name, short):
+        if key in _CITY_COORDS:
+            return _CITY_COORDS[key]
+    if short in _WEATHER_COORDS_CACHE:
+        return _WEATHER_COORDS_CACHE[short]
+    params = urllib.parse.urlencode({"name": short, "count": 1, "language": "zh", "format": "json"})
+    data = _weather_http_json(f"https://geocoding-api.open-meteo.com/v1/search?{params}")
+    results = (data or {}).get("results") or []
+    if not results:
+        return None
+    try:
+        coords = (float(results[0]["latitude"]), float(results[0]["longitude"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+    _WEATHER_COORDS_CACHE[short] = coords
+    return coords
+
+
+def _weather_num(value: Any) -> float | None:
+    try:
+        if value is None or value == "":
+            return None
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _fetch_weather_payload(city: str) -> dict[str, Any] | None:
+    """从 Open-Meteo 拉取实况 + 4 日预报，映射成控制台 / 墨水屏渲染需要的字段。"""
+    coords = _weather_coords(city)
+    if not coords:
+        return None
+    latitude, longitude = coords
+    params = urllib.parse.urlencode({
+        "latitude": f"{latitude:.4f}",
+        "longitude": f"{longitude:.4f}",
+        "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,wind_direction_10m",
+        "daily": "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset",
+        "timezone": "Asia/Shanghai",
+        "forecast_days": 4,
+    })
+    data = _weather_http_json(f"https://api.open-meteo.com/v1/forecast?{params}")
+    if not data:
+        return None
+    current = data.get("current")
+    if not isinstance(current, dict):
+        return None
+    temp = _weather_num(current.get("temperature_2m"))
+    if temp is None:
+        return None
+    feels = _weather_num(current.get("apparent_temperature"))
+    humidity = _weather_num(current.get("relative_humidity_2m"))
+    code = current.get("weather_code")
+    desc = _weather_desc(code, temp)
+
+    daily = data.get("daily") if isinstance(data.get("daily"), dict) else {}
+    times = daily.get("time") or []
+    highs = daily.get("temperature_2m_max") or []
+    lows = daily.get("temperature_2m_min") or []
+    daily_codes = daily.get("weather_code") or []
+    rises = daily.get("sunrise") or []
+    sets = daily.get("sunset") or []
+
+    today_high_num = _weather_num(highs[0]) if highs else None
+    today_low_num = _weather_num(lows[0]) if lows else None
+    fmt_temp = lambda v: f"{int(round(v))}°" if v is not None else "--°"  # noqa: E731
+    fmt_clock = lambda raw: (str(raw)[11:16] if raw and len(str(raw)) >= 16 else "--:--")  # noqa: E731
+
+    wind_level = _weather_wind_level(current.get("wind_speed_10m"))
+    forecast: list[dict[str, Any]] = []
+    for i in range(1, min(4, len(times))):
+        try:
+            day_dt = datetime.fromisoformat(str(times[i]))
+        except ValueError:
+            continue
+        low = _weather_num(lows[i]) if i < len(lows) else None
+        high = _weather_num(highs[i]) if i < len(highs) else None
+        fc_code = daily_codes[i] if i < len(daily_codes) else code
+        avg = ((low or 0) + (high or 0)) / 2 if low is not None and high is not None else None
+        label = "明天" if i == 1 else ("后天" if i == 2 else "周" + "一二三四五六日"[day_dt.weekday()])
+        forecast.append({
+            "day": label,
+            "date": day_dt.strftime("%m-%d"),
+            "temp_range": f"{fmt_temp(low)}~{fmt_temp(high)}",
+            "desc": _weather_desc(fc_code, avg),
+            "code": int(fc_code) if _weather_num(fc_code) is not None else -1,
+        })
+
+    now = datetime.now(UTC).astimezone()
+    short = re.sub(r"(特别行政区|自治州|自治县|地区|盟|市|区|县)$", "", city) or city
     return {
-        "city": city or "杭州",
-        "city_pinyin": _CITY_PINYIN.get(city or "杭州", ""),
+        "city": city,
+        "city_pinyin": _CITY_PINYIN.get(city) or _CITY_PINYIN.get(short, ""),
         **_solar_term_info(now),
         **_lunar_date_info(now),
-        "plate_limit": plate_limit,
-        "today_temp": "22°",
-        "current_temp": "21°",
-        "feels_like": "26°",
-        "today_desc": "小雨",
-        "today_code": 2,
-        "today_low": "19°",
-        "today_high": "24°",
-        "today_humidity": "62%",
-        "today_wind_dir": "东南风",
-        "today_wind_level": "3 级",
-        "sunrise": "06:12",
-        "sunset": "17:48",
-        "advice": "雨天出门，记得带伞。",
+        "plate_limit": _weather_plate_limit(now),
+        "today_temp": fmt_temp(temp),
+        "current_temp": fmt_temp(temp),
+        "feels_like": fmt_temp(feels),
+        "today_desc": desc,
+        "today_code": int(code) if _weather_num(code) is not None else -1,
+        "today_low": fmt_temp(today_low_num),
+        "today_high": fmt_temp(today_high_num),
+        "today_humidity": f"{int(round(humidity))}%" if humidity is not None else "--",
+        "today_wind_dir": _weather_wind_dir(current.get("wind_direction_10m")),
+        "today_wind_level": wind_level,
+        "sunrise": fmt_clock(rises[0] if rises else ""),
+        "sunset": fmt_clock(sets[0] if sets else ""),
+        "advice": _weather_advice(desc, today_low_num, today_high_num, wind_level),
         "updated_at": now.strftime("%Y-%m-%d %H:%M"),
-        # 预报日期必须跟着当天走：写死的日期（如 10-22）会在十一月露馅。
-        # 数值仍是演示值，接真实源时连这里一起替换。
-        "forecast": [
-            {
-                "day": "明天" if i == 1 else ("后天" if i == 2 else "周" + "一二三四五六日"[(now + timedelta(days=i)).weekday()]),
-                "date": (now + timedelta(days=i)).strftime("%m-%d"),
-                "temp_range": rng,
-                "desc": desc,
-                "code": code,
-            }
-            for i, desc, code, rng in (
-                (1, "多云", 1, "19°~23°"),
-                (2, "多云转晴", 2, "20°~26°"),
-                (3, "小雨", 61, "18°~24°"),
-            )
-        ],
+        "forecast": forecast,
     }
+
+
+def _weather_unavailable_payload(city: str) -> dict[str, Any]:
+    """所有数据源失败且无旧缓存时的兜底：宁可显示「暂无数据」也不再出假温度。"""
+    now = datetime.now(UTC).astimezone()
+    short = re.sub(r"(特别行政区|自治州|自治县|地区|盟|市|区|县)$", "", city) or city
+    return {
+        "city": city,
+        "city_pinyin": _CITY_PINYIN.get(city) or _CITY_PINYIN.get(short, ""),
+        **_solar_term_info(now),
+        **_lunar_date_info(now),
+        "plate_limit": _weather_plate_limit(now),
+        "today_temp": "--°",
+        "current_temp": "--°",
+        "feels_like": "--°",
+        "today_desc": "暂无数据",
+        "today_code": -1,
+        "today_low": "--°",
+        "today_high": "--°",
+        "today_humidity": "--",
+        "today_wind_dir": "",
+        "today_wind_level": "",
+        "sunrise": "--:--",
+        "sunset": "--:--",
+        "advice": "天气数据暂不可用，请稍后再试。",
+        "updated_at": now.strftime("%Y-%m-%d %H:%M"),
+        "forecast": [],
+    }
+
+
+def _weather_payload(city: str) -> dict[str, Any]:
+    """天气预览 / 设备渲染共用数据：真实天气源 + 10 分钟缓存。
+
+    与设备解耦：只依赖城市，不需要先绑定/选中设备；失败时优先回退旧缓存，
+    没有旧缓存则返回「暂无数据」，不再使用演示假数据。
+    """
+    city_name = (city or "").strip() or "杭州"
+    cached = _WEATHER_CACHE.get(city_name)
+    now_ts = time.monotonic()
+    if cached and now_ts - cached[0] < _WEATHER_CACHE_TTL:
+        return cached[1]
+    try:
+        payload = _fetch_weather_payload(city_name)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[WEATHER] build failed city=%s: %s", city_name, exc)
+        payload = None
+    if payload:
+        _WEATHER_CACHE[city_name] = (now_ts, payload)
+        return payload
+    if cached:
+        return cached[1]
+    return _weather_unavailable_payload(city_name)
 
 
 @router.get("/api/weather")
