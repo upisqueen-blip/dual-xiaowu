@@ -1227,6 +1227,61 @@ def _render_xiaowu_today(cfg_root: dict, a_cfg: dict, w: int, h: int, colors: in
     return img
 
 
+def _render_clock(w: int, h: int, colors: int = 2,
+                  battery: Optional[int] = None, mac: str = "") -> Image.Image:
+    """系统默认 A 屏时钟版式（参考用户视频）：大号 HH:MM + 底线 + 日期/供电。
+
+    设备每分钟整点拉一次 DUAL_A，分钟变化由 A 屏差分快刷完成（不是秒表），
+    所以这里不画秒；日期、星期与供电信息取自服务端当前时间与设备上报电量。
+    """
+    s = w / 400.0
+    img = _palette_p_image(w, h, colors) if colors >= 3 else Image.new("1", (w, h), 1)
+    draw = ImageDraw.Draw(img)
+    fg = 0
+    now = datetime.now()
+    time_text = now.strftime("%H:%M")
+
+    # 大数字：按目标高度选字号，再横向压到视频里的窄长比例（1bpp 阈值化保持锐利）。
+    target_h = max(1, int(h * 0.44))
+    size = max(10, int(40 * s))
+    limit = max(40, int(340 * s))
+    font = _load_cjk(size)
+    while size < limit:
+        probe = _load_cjk(size + 1)
+        box = draw.textbbox((0, 0), time_text, font=probe)
+        if box[3] - box[1] > target_h:
+            break
+        size += 1
+        font = probe
+    box = draw.textbbox((0, 0), time_text, font=font)
+    tw, th = box[2] - box[0], box[3] - box[1]
+    pad = max(2, int(4 * s))
+    layer = Image.new("L", (tw + pad * 2, th + pad * 2), 255)
+    ImageDraw.Draw(layer).text((pad - box[0], pad - box[1]), time_text,
+                               fill=0, font=font)
+    max_w = int(w * 0.82)
+    if layer.width > max_w:
+        layer = layer.resize((max_w, layer.height), Image.LANCZOS)
+    mask = layer.point(lambda v: 255 if v < 150 else 0)
+    img.paste(fg, ((w - layer.width) // 2,
+                   int(h * 0.42) - layer.height // 2), mask)
+
+    # 底部分隔线 + 日期/星期/供电（未接电池 = USB 外接供电，与视频文案一致）。
+    line_y = int(h * 0.80)
+    draw.line([(int(w * 0.06), line_y), (w - int(w * 0.06), line_y)],
+              fill=fg, width=max(1, int(round(1 * s))))
+    weekdays = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+    power = ("USB 供电" if battery is None
+             else f"电量 {max(0, min(100, int(battery)))}%")
+    meta = f"{now.month}月{now.day}日 {weekdays[now.weekday()]} · {power}"
+    f_meta = _load_cjk(max(10, int(13 * s)))
+    mb = draw.textbbox((0, 0), meta, font=f_meta)
+    mw, mh = mb[2] - mb[0], mb[3] - mb[1]
+    meta_y = line_y + (h - line_y - mh) // 2 - mb[1] - int(1 * s)
+    draw.text(((w - mw) // 2 - mb[0], meta_y), meta, fill=fg, font=f_meta)
+    return img
+
+
 def render_scene_modules(title: str, modules: list, w: int, h: int, colors: int,
                          footer: str = "") -> Image.Image:
     scale = w / 400.0
@@ -2750,13 +2805,20 @@ def _render_dual_screen_inner(mac: str, screen: str, w: int, h: int, colors: int
             scene_key = str(cfg_root.get("sceneKey") or DEFAULT_SCENE_KEY)
             scene_cfg = (cfg_root.get("config") or {}).get(scene_key) or {}
             a_cfg = scene_cfg.get("a") or {}
-            # 系统场景 A 屏默认「产品引导页」：一体双屏是什么、怎么唤醒、能配哪些
-            # 场景。绑定后内容为空时，「小悟今日」只会显示「今天没有安排」，信息量
-            # 远不如引导页；后台仍可把 a.mode 显式设成 xiaowu-today 换回日常首页。
+            # 系统场景 A 屏默认「时钟」：大号 HH:MM + 日期星期 + 供电，设备每分钟
+            # 整点拉图、分钟变化走差分快刷（见 render_api 的 X-Refresh-Minutes=1）。
+            # 仍可在后台把 a.mode 改成 welcome / xiaowu-today 等换回引导页或今日首页。
             # B 屏默认仍是 weather（见下方 b_mode），天气不动。
-            mode = str(a_cfg.get("mode") or ("welcome" if scene_key == "system"
+            mode = str(a_cfg.get("mode") or ("clock" if scene_key == "system"
                                              else "fate-sign" if scene_key == "fate"
                                              else "notes"))
+            # 番茄钟是跨场景的内置接入：任何场景（包括传统文化）只要 A 屏选了
+            # mode=pomodoro 都直接出番茄钟版式，不能被 fate 等场景分支抢走。
+            if mode == "pomodoro":
+                return _render_pomodoro(mac, a_cfg, w, h, colors, screen="A")
+            # 系统默认时钟：不依赖任何内容数据，只读服务端当前时间/电量。
+            if mode == "clock":
+                return _render_clock(w, h, colors, battery=battery, mac=mac)
             # 传统文化 · 命理：A 屏默认「星座摘要 + 流年运势曲线」，B 屏放四柱命盘；
             # 也保留 A 切紫微十二宫 / 四柱八字旧版式的入口。
             if scene_key == "fate" or mode in ("fate-bazi", "bazi", "fate-ziwei",
@@ -2867,6 +2929,9 @@ def _render_dual_screen_inner(mac: str, screen: str, w: int, h: int, colors: int
         b_cfg = scene_cfg.get("b") or {}
         # 未配置设备的出厂默认：系统场景 B 屏展示天气（A 屏是欢迎页引导去后台配置）。
         b_mode = str(b_cfg.get("mode") or ("weather" if scene_key in ("system", "study") else "family" if scene_key == "family" else "health-plan" if scene_key == "health" else "finance-trend" if scene_key == "finance" else "fate-bazi" if scene_key == "fate" else "office"))
+        # 番茄钟跨场景接入：先于 fate / 家庭等场景分支判断。
+        if b_mode == "pomodoro":
+            return _render_pomodoro(mac, b_cfg, w, h, colors, screen="B")
         # 传统文化 · 命理：B 屏与 A 屏同一体系、内容对调 —— A 摘要+曲线 → B 四柱命盘，
         # A 紫微斗数 → B 大限/流年/四化，A 四柱 → B 八字流运（旧版式）。
         if scene_key == "fate":
@@ -3105,15 +3170,21 @@ def _render_pomodoro(mac: str, cfg: dict, w: int, h: int, colors: int, screen: s
     margin = int(16 * scale)
 
     session = None
-    try:
-        session = store.get_pomodoro_session(mac)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("[POMODORO] 读取会话失败 %s: %s", mac, exc)
-    view = _pm.view(session)
-    if session is None:
-        # 没跑过任何会话时，用后台配置的预设兜底展示，避免屏上一片空白
+    # 配置表单的「实时预览」只按当前表单预设画「空闲待开始」画面：
+    # 不能被设备里残留的旧会话（例如上次 25/5 跑到 over 的「专注结束 00:00」）顶掉，
+    # 否则后台改了 45 分钟预览还是旧值。
+    preview_only = bool(cfg.get("preview"))
+    if not preview_only:
+        try:
+            session = store.get_pomodoro_session(mac)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[POMODORO] 读取会话失败 %s: %s", mac, exc)
+    if preview_only or session is None:
+        # 没跑过任何会话（或配置预览）时，用后台配置的预设兜底展示
         preset = _pm.preset_from_config(cfg)
         view = _pm.view(_pm.stop(mac, preset))
+    else:
+        view = _pm.view(session)
 
     if screen.upper() == "B":
         stats = {"focus_count": 0, "focus_seconds": 0}
@@ -3121,7 +3192,10 @@ def _render_pomodoro(mac: str, cfg: dict, w: int, h: int, colors: int, screen: s
             stats = store.get_pomodoro_daily(mac, datetime.now().strftime("%Y-%m-%d"))
         except Exception as exc:  # noqa: BLE001
             logger.warning("[POMODORO] 读取统计失败 %s: %s", mac, exc)
-        return _draw_pomodoro_b(draw, img, _pm.screen_b(view, stats), w, h, scale, fg, accent)
+        # 四色屏（黑白红黄）才有黄色：阶段标签黄底、进度条黄轨道。
+        yellow_idx = 2 if colors >= 4 else None
+        return _draw_pomodoro_b(draw, img, _pm.screen_b(view, stats), w, h, scale, fg, accent,
+                                yellow=yellow_idx)
     return _draw_pomodoro_a(draw, img, _pm.screen_a(view), w, h, scale, fg, accent)
 
 
@@ -3172,19 +3246,38 @@ def _draw_pomodoro_a(draw, img, data: dict, w: int, h: int, scale: float,
 
 
 def _draw_pomodoro_b(draw, img, data: dict, w: int, h: int, scale: float,
-                     fg: int, accent: int) -> Image.Image:
-    """B 屏四条横带：标题 / 两个大数字 / 进度条 / 下一步。全部按带宽排，不叠字。"""
+                     fg: int, accent: int, yellow: Optional[int] = None) -> Image.Image:
+    """B 屏四条横带：标题 / 两个大数字 / 进度条 / 下一步。全部按带宽排，不叠字。
+
+    四色屏（yellow 有值）时阶段标签用黄底黑字、进度条用黄色轨道，
+    把黑白红黄四种颜色都用上；三色 / 黑白屏自动退化为描边标签。
+    """
     margin = int(16 * scale)
     font_title = _load_cjk(max(15, int(21 * scale)), bold=True)
     font_big = _load_cjk(max(18, int(31 * scale)), bold=True)
     font_meta = _load_cjk(max(10, int(13 * scale)))
     font_hint = _load_cjk(max(11, int(15 * scale)), bold=True)
 
-    # 带 1：标题 + 阶段
-    draw.text((margin, int(16 * scale)), data["title"], fill=fg, font=font_title, anchor="lm")
-    draw.text((w - margin, int(16 * scale)), data.get("footer") or "", fill=accent,
-              font=font_meta, anchor="rm")
-    draw.line([(margin, int(32 * scale)), (w - margin, int(32 * scale))], fill=fg, width=max(1, int(1.5 * scale)))
+    # 带 1：标题 + 阶段标签（四色屏黄底黑字，其余描边）
+    title_y = int(17 * scale)
+    draw.text((margin, title_y), data["title"], fill=fg, font=font_title, anchor="lm")
+    phase = str(data.get("footer") or "")
+    if phase:
+        pad = int(7 * scale)
+        chip_h = max(14, int(21 * scale))
+        tw = _text_w(draw, phase, font_meta)
+        cx2 = w - margin
+        cx1 = cx2 - tw - pad * 2
+        box = [cx1, title_y - chip_h // 2, cx2, title_y + chip_h // 2]
+        if yellow is not None:
+            draw.rounded_rectangle(box, radius=max(2, int(4 * scale)), fill=yellow)
+            draw.text(((cx1 + cx2) / 2, title_y), phase, fill=fg, font=font_meta, anchor="mm")
+        else:
+            draw.rounded_rectangle(box, radius=max(2, int(4 * scale)), outline=accent,
+                                   width=max(1, int(1.5 * scale)))
+            draw.text(((cx1 + cx2) / 2, title_y), phase, fill=accent, font=font_meta, anchor="mm")
+    draw.line([(margin, int(34 * scale)), (w - margin, int(34 * scale))], fill=fg,
+              width=max(1, int(1.5 * scale)))
 
     # 带 2：番茄数（强调色）/ 累计时长，共用一条基线
     big_baseline = int(h * 0.30)
@@ -3193,13 +3286,15 @@ def _draw_pomodoro_b(draw, img, data: dict, w: int, h: int, scale: float,
     draw.text((w - margin, big_baseline), _ellipsis_text(draw, data["time_text"], font_big, int(w * 0.42)),
               fill=fg, font=font_big, anchor="rm")
 
-    # 带 3：轮次进度条 + 标签
+    # 带 3：轮次进度条 + 标签（四色屏黄轨红条，其余白轨红条）
     bar_y = int(h * 0.53)
     bar_h = max(6, int(10 * scale))
+    if yellow is not None:
+        draw.rectangle([margin, bar_y, w - margin, bar_y + bar_h], fill=yellow)
     draw.rectangle([margin, bar_y, w - margin, bar_y + bar_h], outline=fg, width=max(1, int(1.5 * scale)))
     fill_w = int((w - 2 * margin) * max(0, min(100, int(data["progress"]))) / 100)
     if fill_w > 0:
-        draw.rectangle([margin, bar_y, margin + fill_w, bar_y + bar_h], fill=accent)
+        draw.rectangle([margin + 1, bar_y + 1, margin + max(1, fill_w - 1), bar_y + bar_h - 1], fill=accent)
     draw.text((margin, bar_y + bar_h + int(12 * scale)), data["bar_text"], fill=fg, font=font_meta, anchor="lm")
 
     # 带 4：下一步

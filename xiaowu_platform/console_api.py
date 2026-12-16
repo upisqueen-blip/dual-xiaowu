@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 from .settings import settings
 from .store import Store, now_iso
 from . import finance as _finance
+from . import pomodoro as _pomodoro
 from . import weread as _weread
 from . import render as _render
 
@@ -351,7 +352,7 @@ def claim(body: ClaimIn, user_id: str = Depends(current_user)) -> dict[str, Any]
 
 # ——— 双屏内容配置 ———
 def _factory_system_config(mac: str) -> dict[str, Any]:
-    """出厂默认双屏配置：系统场景（A 屏欢迎页 + B 屏本地天气）。
+    """出厂默认双屏配置：系统场景（A 屏时钟 + B 屏本地天气）。
 
     新设备刚绑定、用户还没在后台保存过任何内容时，dual-config 返回它，
     固件才会判定「已启用双屏」并开始拉图——否则屏幕上只有固件内置欢迎页，
@@ -367,9 +368,9 @@ def _factory_system_config(mac: str) -> dict[str, Any]:
         "config": {
             "system": {
                 "a": {
-                    "mode": "xiaowu-today", "title": "小悟今日", "source": "设备数据",
-                    "refresh": "随双屏刷新",
-                    "modules": ["日期星期", "今日安排", "电量", "尾号"],
+                    "mode": "clock", "title": "时钟", "source": "设备时钟",
+                    "refresh": "每 1 分钟",
+                    "modules": ["时间", "日期星期", "供电/电量"],
                 },
                 "b": {
                     "mode": "weather", "title": "本地天气",
@@ -398,9 +399,14 @@ def get_dual_config(
     else:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该设备配置")
     cfg = store.get_content_config(mac)
+    # 番茄钟变化单独用 pomodoro_rev 通知设备（只快刷 A 屏），不碰配置版本
+    # updated_at —— 否则每次按 OK 都会让固件判定「配置更新」并把 B 屏四色全刷。
+    pomo = store.get_pomodoro_session(mac)
+    pomo_rev = str((pomo or {}).get("updated_at") or "")
     if not cfg:
         # 未配置 = 出厂状态，走系统场景默认（不写库，避免把默认值当成用户数据）。
-        return {"config": _factory_system_config(mac), "updated_at": "factory-system-v1"}
+        return {"config": _factory_system_config(mac),
+                "updated_at": "factory-system-v1", "pomodoro_rev": pomo_rev}
     # 微信读书 Key 是账号凭证：对外回显一律脱敏（渲染在服务端读原始值）
     content = cfg.get("content")
     if isinstance(content, dict) and content.get("wereadApiKey"):
@@ -409,6 +415,8 @@ def get_dual_config(
         content = dict(content)
         content["wereadApiKey"] = _mask_weread_key(key)
         cfg["content"] = content
+    cfg = dict(cfg)
+    cfg["pomodoro_rev"] = pomo_rev
     return cfg
 
 
@@ -442,22 +450,135 @@ def post_dual_config(mac: str, body: dict[str, Any], user_id: str = Depends(curr
     return {"ok": True, "updated_at": ts}
 
 
+# ——— 番茄钟（内容管理「番茄钟」tab 与手机端共用同一会话）———
+POMODORO_ACTIONS = ("start", "pause", "resume", "skip", "stop")
+
+
+class PomodoroActionIn(BaseModel):
+    """控制请求体：省略 preset 用后台配置；字符串 = 内置预设 key；
+    dict = 自定义时长（focus_minutes / short_break_minutes / long_break_minutes /
+    long_break_after / name / key），缺省字段回落到所选内置预设。"""
+
+    preset: str | dict[str, Any] | None = None
+
+
+def _pomodoro_preset_for_device(mac: str, override: str | dict[str, Any] | None = None) -> _pomodoro.Preset:
+    """优先级：本次传入的预设 > 当前场景屏幕里配的 preset > 内置默认。"""
+    if isinstance(override, dict):
+        return _pomodoro.preset_from_config({"preset": override})
+    if isinstance(override, str) and override.strip():
+        return _pomodoro.resolve_preset(override.strip())
+    row = store.get_content_config(mac) or {}
+    payload = row.get("config") or {}
+    scene_key = str(payload.get("sceneKey") or "office")
+    scene = (payload.get("config") or {}).get(scene_key) or {}
+    return _pomodoro.preset_from_config(scene.get("a") or scene.get("b") or {})
+
+
+def _pomodoro_payload_for(mac: str) -> dict[str, Any]:
+    session = store.get_pomodoro_session(mac)
+    view = _pomodoro.view(session)
+    today = _pomodoro.now_utc().astimezone().strftime("%Y-%m-%d")
+    stats = store.get_pomodoro_daily(mac, today)
+    ticking = bool(session and session.get("status") == _pomodoro.RUNNING and not view["over"])
+    return {
+        "device_id": mac,
+        "state": {**view, "ticking": ticking},
+        "session": {k: v for k, v in (session or {}).items() if k != "device_id"},
+        "stats": stats,
+        "screen_a": _pomodoro.screen_a(view),
+        "screen_b": _pomodoro.screen_b(view, stats),
+        "presets": _pomodoro.preset_public(),
+    }
+
+
+@router.get("/api/device/{mac}/pomodoro")
+def device_pomodoro_state(
+    mac: str,
+    x_device_token: Annotated[str | None, Header()] = None,
+    user_id: str | None = Depends(optional_user),
+) -> dict[str, Any]:
+    """番茄钟状态：内容后台（用户令牌）与设备端（X-Device-Token）共用。
+
+    设备端按 OK 开始/暂停前需要知道当前 status 与 preset，固件会带设备令牌
+    调用本接口；与 dual-config 的鉴权口径保持一致，避免设备侧另开一套用户会话。
+    """
+    mac = mac.strip().upper()
+    device_ok = bool(x_device_token and store.verify_device_token(mac, x_device_token))
+    if not device_ok and not (user_id and can_manage_device(user_id, mac)):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "设备未绑定到当前账号")
+    return _pomodoro_payload_for(mac)
+
+
+@router.post("/api/device/{mac}/pomodoro/{action}")
+def device_pomodoro_action(
+    mac: str,
+    action: str,
+    body: PomodoroActionIn | None = None,
+    x_device_token: Annotated[str | None, Header()] = None,
+    user_id: str | None = Depends(optional_user),
+) -> dict[str, Any]:
+    if action not in POMODORO_ACTIONS:
+        raise HTTPException(status.HTTP_404_NOT_FOUND,
+                            f"unknown action, expected one of {POMODORO_ACTIONS}")
+    mac = mac.strip().upper()
+    device_ok = bool(x_device_token and store.verify_device_token(mac, x_device_token))
+    user_ok = bool(user_id and can_manage_device(user_id, mac))
+    if not device_ok and not user_ok:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "设备未绑定到当前账号")
+
+    now = _pomodoro.now_utc()
+    session = store.get_pomodoro_session(mac)
+    preset = _pomodoro_preset_for_device(mac, body.preset if body else None)
+    if action == "start":
+        session = _pomodoro.new_session(mac, preset, now)
+    elif action == "stop":
+        session = _pomodoro.stop(mac, preset, now)
+    elif session is None:
+        # 没跑过就别硬推进：先把预设摆出来，等用户点开始。
+        session = _pomodoro.stop(mac, preset, now)
+    elif action == "pause":
+        session = _pomodoro.pause(session, now)
+    elif action == "resume":
+        session = _pomodoro.resume(session, now)
+    elif action == "skip":
+        # 只有真正跑满的专注回合才记一个番茄；中途跳过不计数，避免统计注水。
+        before = _pomodoro.view(session, now)
+        if session.get("phase") == _pomodoro.FOCUS and before["over"]:
+            store.bump_pomodoro_daily(mac, now.astimezone().strftime("%Y-%m-%d"),
+                                      int(session.get("duration_s") or 0))
+        session = _pomodoro.advance(session, now, skipped=True)
+
+    store.save_pomodoro_session(session)
+    store.set_pending_refresh(mac, True)
+    # 不再 _bump_config_revision：会话的 updated_at 会通过 dual-config 的
+    # pomodoro_rev 下发，固件只快刷 A 屏，B 屏保持自己的慢周期不动。
+    actor = user_id if user_ok and user_id else f"device:{mac}"
+    store.audit(actor, f"pomodoro.{action}", mac,
+                {"phase": session.get("phase"), "preset": session.get("preset_key")})
+    return _pomodoro_payload_for(mac)
+
+
 # ——— 已上线应用目录（供内容后台选择并配置到双屏）———
+# 平台内置接入（番茄钟等）与开发者审核通过的 ISV 应用合并在同一份目录里：
+# - 内置接入带 mode 字段，前端可直接映射成双屏模式，不走 published-app 卡片渲染；
+# - 开发者应用保持 mode="published-app"，由 _render_published_app 出二维码卡片。
 @router.get("/api/published-apps")
 def published_apps_for_console(user_id: str = Depends(current_user)) -> dict[str, Any]:
-    apps = store.list_published_apps(enabled_only=True)
-    return {
-        "apps": [
-            {
-                "app_id": a["app_id"],
-                "name": a["name"],
-                "description": a.get("description") or "",
-                "scene": a["scene"],
-                "preview_url": a["preview_url"],
-            }
-            for a in apps
-        ]
-    }
+    from . import builtin_apps as _builtin
+    apps = _builtin.builtin_apps() + [
+        {
+            "app_id": a["app_id"],
+            "name": a["name"],
+            "description": a.get("description") or "",
+            "scene": a["scene"],
+            "preview_url": a["preview_url"],
+            "mode": "published-app",
+            "builtin": False,
+        }
+        for a in store.list_published_apps(enabled_only=True)
+    ]
+    return {"apps": apps}
 
 
 class SceneCreateIn(BaseModel):

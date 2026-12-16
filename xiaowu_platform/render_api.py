@@ -50,6 +50,7 @@ store = Store(settings.database_path)
 # 标题塞进渲染配置，于是「小悟今日」的品牌行被渲染成 "xiaowu-today"（渲染器按
 # 8 字截断 → "xiaowu-t"），看起来像乱码。这里给已知模式一个正经名字。
 _MODE_TITLES = {
+    "clock": "时钟",
     "xiaowu-today": "小悟今日",
     "welcome": "产品引导",
     "notes": "便签",
@@ -88,6 +89,99 @@ _MODE_TITLES = {
     "ziwei": "紫微十二宫（四色）",
 }
 router = APIRouter(tags=["render"])
+
+
+def _dual_a_mode(dual_cfg: Optional[dict]) -> str:
+    if not isinstance(dual_cfg, dict):
+        return ""
+    scene_key = str(dual_cfg.get("sceneKey") or "")
+    scene = (dual_cfg.get("config") or {}).get(scene_key) or {}
+    mode = str((scene.get("a") or {}).get("mode") or "")
+    # 与 render.py 一致：系统场景 A 屏未显式配置时默认时钟。
+    if not mode and (scene_key or "system") == "system":
+        return "clock"
+    return mode
+
+
+def _clock_mode(dual_cfg: Optional[dict], screen: str = "A") -> bool:
+    """系统默认时钟版式：只对 A 屏生效，需要每分钟整点拉图换分钟数字。"""
+    if str(screen).upper() != "A":
+        return False
+    return _dual_a_mode(dual_cfg) == "clock"
+
+
+def _pomodoro_render_headers(mac: str, dual_cfg: Optional[dict]) -> dict[str, str]:
+    """给固件的渲染提示头：当前 A 屏版式 + 番茄钟状态/预设。
+
+    固件只在 A 屏版式为 ``pomodoro`` 时把 OK / +/- 映射到番茄钟操作；
+    其它场景完全按下发头为空走原来的首页/看板按键逻辑，不会误抢按键。
+    """
+    headers: dict[str, str] = {}
+    a_mode = _dual_a_mode(dual_cfg)
+    if a_mode:
+        headers["X-A-Mode"] = a_mode
+    if a_mode != "pomodoro":
+        return headers
+
+    from . import pomodoro as _pm
+
+    scene_key = str((dual_cfg or {}).get("sceneKey") or "")
+    scene = ((dual_cfg or {}).get("config") or {}).get(scene_key) or {}
+    a_cfg = scene.get("a") or {}
+    session = store.get_pomodoro_session(mac)
+    preset_key = ""
+    status = "idle"
+    if session:
+        view = _pm.view(session)
+        raw_status = str(session.get("status") or _pm.IDLE)
+        if raw_status == _pm.PAUSED:
+            status = "paused"
+        elif raw_status == _pm.RUNNING:
+            status = "over" if view.get("over") else "running"
+        else:
+            status = "idle"
+        preset_key = str(session.get("preset_key") or "")
+    if not preset_key:
+        preset_key = _pm.preset_from_config(a_cfg).key
+    headers["X-Pomodoro-Status"] = status
+    headers["X-Pomodoro-Preset"] = preset_key
+    headers["X-Pomodoro-Presets"] = ",".join(_pm.PRESETS.keys())
+    return headers
+
+
+def _pomodoro_ticking(mac: str, dual_cfg: Optional[dict], screen: str = "A") -> bool:
+    """A 屏（黑白快刷）在番茄钟正在计时时需要每分钟刷新，让倒计时数字跳动。
+
+    只对 **A 屏** 生效：B 屏（四色全刷耗时长）只展示今日统计，按自己的刷新周期
+    （默认 30 分钟，可由后台「刷新频率」配置）更新，不跟着 A 屏每分钟全刷。
+    暂停 / 达标超时 / 停止后返回 False，A 屏也自动回到后台配置的刷新周期。
+    """
+    if str(screen).upper() != "A":
+        return False
+    if not isinstance(dual_cfg, dict):
+        return False
+    try:
+        from . import pomodoro as _pm
+        scene_key = dual_cfg.get("sceneKey")
+        scene = (dual_cfg.get("config") or {}).get(scene_key) or {}
+        modes = {str((scene.get(k) or {}).get("mode") or "") for k in ("a", "b")}
+        if "pomodoro" not in modes:
+            return False
+        session = store.get_pomodoro_session(mac)
+        if not session or session.get("status") != _pm.RUNNING:
+            return False
+        return not _pm.view(session)["over"]
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _scene_uses_pomodoro(dual_cfg: Optional[dict]) -> bool:
+    if not isinstance(dual_cfg, dict):
+        return False
+    scene_key = dual_cfg.get("sceneKey")
+    scene = (dual_cfg.get("config") or {}).get(scene_key) or {}
+    return any(str((scene.get(k) or {}).get("mode") or "") == "pomodoro"
+               for k in ("a", "b"))
 
 
 def _pack_raw(img, colors: int, bpp: int) -> bytes:
@@ -277,6 +371,17 @@ def render(
     # 拿不到（老配置没这个字段 / 文案是「随双屏刷新」）就按默认值兜底。
     refresh_minutes, refresh_source = refresh_minutes_from_config(
         dual_cfg, screen, default=5 if screen == "A" else 30)
+    # 番茄钟运行中：只把 A 屏（黑白快刷）压到 1 分钟，倒计时数字每分钟跳一次。
+    # B 屏四色全刷很慢，按自己的刷新周期（默认 30 分钟）走，不跟着 A 屏全刷。
+    if _pomodoro_ticking(mac, dual_cfg, screen):
+        refresh_minutes, refresh_source = 1, "pomodoro"
+    elif _clock_mode(dual_cfg, screen):
+        # 时钟模式：A 屏每分钟整点拉图，分钟变化走差分快刷；B 屏照常按自身周期全刷。
+        refresh_minutes, refresh_source = 1, "clock"
+    elif screen == "B" and _scene_uses_pomodoro(dual_cfg) and refresh_minutes < 5:
+        # 旧配置里 B 屏刷新频率被存成「每 1 分钟」（解析后最小是 2）：
+        # 番茄钟场景下强制回落到 30 分钟，避免四色屏每分钟全刷一次。
+        refresh_minutes, refresh_source = 30, "pomodoro-b"
     headers = {
         "X-Render-Time-Ms": str(elapsed_ms),
         "X-Mode-Id": str(persona or ""),
@@ -286,6 +391,10 @@ def render(
         "X-Panel-Colors": str(eff_colors),
         "X-Colors-Source": colors_source,
     }
+    try:
+        headers.update(_pomodoro_render_headers(mac, dual_cfg))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[POMODORO] 响应头生成失败 %s: %s", mac, exc)
     if store.consume_pending_refresh(mac):
         headers["X-Pending-Refresh"] = "1"
     return Response(content=out_bytes, media_type=out_media, headers=headers)
@@ -304,6 +413,15 @@ def preview(
     bMode: Optional[str] = Query(default=None),
     appId: Optional[str] = Query(default=None),
     forceColors: Optional[int] = Query(default=None, ge=2, le=4),
+    # 番茄钟配置预览：pomoPreview=1 画「空闲待开始」，pomo* 是当前表单里的预设参数
+    # （未保存也立即生效），避免后台改了时长预览却被设备旧会话/旧配置顶掉。
+    pomoPreview: int = Query(default=0, ge=0, le=1),
+    pomoKey: Optional[str] = Query(default=None),
+    pomoName: Optional[str] = Query(default=None),
+    pomoFocus: Optional[int] = Query(default=None, ge=1, le=600),
+    pomoShort: Optional[int] = Query(default=None, ge=1, le=600),
+    pomoLong: Optional[int] = Query(default=None, ge=1, le=600),
+    pomoAfter: Optional[int] = Query(default=None, ge=1, le=24),
     x_device_token: Optional[str] = Header(default=None),
 ):
     """浏览器快照预览：返回 PNG，便于在内容后台/小程序直接核对设备将显示的内容。
@@ -359,7 +477,7 @@ def preview(
     if aMode or bMode or sceneKey:
         sk = (sceneKey or "system").strip() or "system"
         # 系统场景（默认场景）的 A/B 兜底：A 小悟今日首页、B 天气。
-        default_a = ("welcome" if sk == "system"
+        default_a = ("clock" if sk == "system"
                      else "fate-sign" if sk == "fate" else "finance-watch")
         default_b = ("weather" if sk == "system"
                      else "fate-bazi" if sk == "fate" else "finance-trend")
@@ -419,6 +537,30 @@ def preview(
                                 if key == "title" and not same_mode:
                                     continue
                                 override_cfg["config"][sk][kind].setdefault(key, value)
+        # 番茄钟：把表单当前预设写进 A/B 的 pomodoro 配置；pomoPreview=1 时只画空闲态，
+        # 不读设备里可能残留的旧会话（旧会话会让预览永远是「专注结束 00:00」）。
+        pomo_override: dict[str, Any] = {}
+        if pomoKey:
+            pomo_override["key"] = pomoKey
+        if pomoName:
+            pomo_override["name"] = pomoName
+        if pomoFocus is not None:
+            pomo_override["focus_minutes"] = pomoFocus
+        if pomoShort is not None:
+            pomo_override["short_break_minutes"] = pomoShort
+        if pomoLong is not None:
+            pomo_override["long_break_minutes"] = pomoLong
+        if pomoAfter is not None:
+            pomo_override["long_break_after"] = pomoAfter
+        for kind in ("a", "b"):
+            entry = override_cfg["config"][sk][kind]
+            if str(entry.get("mode") or "") != "pomodoro":
+                continue
+            if pomo_override:
+                base_p = entry.get("preset") if isinstance(entry.get("preset"), dict) else {}
+                entry["preset"] = {**base_p, **pomo_override}
+            if pomoPreview:
+                entry["preview"] = True
         # 兜底标题：已知模式给中文名，未知模式再退回模式 key（至少不再是截断的乱码）。
         for kind in ("a", "b"):
             entry = override_cfg["config"][sk][kind]
@@ -477,7 +619,7 @@ def _demo_config() -> dict:
         "config": {
             # 演示默认落在系统场景：与「设备开箱、还没配内容」看到的一致。
             "system": {
-                "a": {"mode": "xiaowu-today", "title": "小悟今日"},
+                "a": {"mode": "clock", "title": "时钟"},
                 "b": {"mode": "weather", "title": "天气"},
             },
             "study": {
