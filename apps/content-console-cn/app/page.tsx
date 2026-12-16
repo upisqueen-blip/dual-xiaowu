@@ -59,7 +59,7 @@ const presetScenes: Record<string, Scene> = {
   system: {
     name: "系统", eyebrow: "默认场景", icon: "系", desc: "开箱即用：A 屏时钟（大号时间每分钟局刷）、B 屏本地天气，也能播 TF 卡相册",
     a: { title: "时钟", source: "设备时钟", refresh: "每 1 分钟", mode: "clock", modules: ["时间", "日期星期", "供电/电量"] },
-    b: { title: "本地天气", source: "和风天气（按城市）", refresh: "每 30 分钟", mode: "weather", modules: ["实时天气", "三日预报", "日出日落", "生活提示"] },
+    b: { title: "本地天气", source: "实时天气（按城市）", refresh: "每 30 分钟", mode: "weather", modules: ["实时天气", "三日预报", "日出日落", "生活提示"] },
   },
   family: {
     name: "家庭", eyebrow: "家庭与日程", icon: "家", desc: "让每个人都看见今天的重要安排",
@@ -1857,7 +1857,7 @@ function ScreenForm({ kind, sceneKey, value, onChange, archive, onFixArchive, aM
   const developerApps = pubApps.filter((a) => !a.builtin);
   const familySource = (mode: string) => kind === "b"
     ? mode === "album" ? "后台相册（内容管理）" : "后台家庭日程（内容管理）"
-    : ({ family: "家庭内容管理（天气、快递缴费、待办、日程、采购、纪念日）", "family-weather": "和风天气 API（设备城市）", "family-express-bills": "家庭内容管理（快递与缴费）", "family-todos": "家庭内容管理（待办与便签）", "family-shopping": "家庭内容管理（采购清单）", "family-anniversary": "家庭内容管理（纪念日）", notes: "后台便签", album: "后台相册（内容管理）" } as Record<string, string>)[mode] || "家庭内容管理";
+    : ({ family: "家庭内容管理（天气、快递缴费、待办、日程、采购、纪念日）", "family-weather": "实时天气 API（设备城市）", "family-express-bills": "家庭内容管理（快递与缴费）", "family-todos": "家庭内容管理（待办与便签）", "family-shopping": "家庭内容管理（采购清单）", "family-anniversary": "家庭内容管理（纪念日）", notes: "后台便签", album: "后台相册（内容管理）" } as Record<string, string>)[mode] || "家庭内容管理";
   // 切换模式时同步「内容来源」文案：家庭与系统场景的 source 有明确归属，
   // 其它场景沿用用户手填值（不覆写）。
   const autoSource = (mode: string): string | null => {
@@ -1865,7 +1865,7 @@ function ScreenForm({ kind, sceneKey, value, onChange, archive, onFixArchive, aM
       if (kind === "b") {
         if (mode === "album-tf") return "TF 卡（/xiaowu/images）";
         if (mode === "album") return "后台相册（内容管理）";
-        return "和风天气（按城市）";
+        return "实时天气（按城市）";
       }
       return mode === "album" ? "后台相册（内容管理）" : "设备内置";
     }
