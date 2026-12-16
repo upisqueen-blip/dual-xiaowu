@@ -11,6 +11,24 @@
 - 管理端：微信小程序负责用户内容管理；PC 端负责完整运营管理
 - 暂不提供：C3/NFC/并口屏适配、真实 BSP、OTA 签名服务、医疗诊断功能
 
+## OpenMoji 素材中台（2026-11-20 新增）
+
+为「小悟换图 H5」和各创作者应用统一提供 OpenMoji 矢量表情素材。OpenMoji 官方无 REST Search API，本中台把「元数据 json + CDN SVG」包装成可直接消费的接口：
+
+| 接口 | 用途 |
+|---|---|
+| `GET /api/openmoji/manifest` | 元数据规模、授权、SVG 源与缓存信息 |
+| `GET /api/openmoji/search?q=猫&page=1&pageSize=24` | 中英双语搜索（4567 条本地索引，支持「猫/狗/微笑/火箭」等中文词），命中字段加权排序 |
+| `GET /api/openmoji/svg/{hexcode}?size=200` | 拉 CDN SVG → 删除渐变/滤镜/半透明 → 颜色映射到 BWYR 四色 → 返回 `image/svg+xml`，15 分钟缓存（推送用） |
+| `GET /api/openmoji/svg/{hexcode}?size=200&raw=1` | 返回 OpenMoji **原版彩色** SVG（只套尺寸、不清洗颜色），前台缩略图/预览用，好看 |
+
+- **双模式出图**（2026-11-20）：原版 OpenMoji 是亮黄 `#FCEA2B` + 橙红 `#EA5A47` 等彩色扁平配色，四色映射后会变暗变糊；新增 `raw=1` 返回原版彩色给前台展示，推送仍走默认四色版本。两套结果分别缓存（key 加 `:raw` 后缀），互不污染。
+- 实现：`xiaowu_platform/openmoji_api.py`；元数据 `data/openmoji.json`（4567 条，2.2MB，本地加载零网络依赖）。
+- SVG 主源 `openmoji.org`（稳定），备源 jsdelivr；`trust_env=True` 走环境代理。
+- 授权 **CC BY-SA 4.0**：所有响应带 `X-OpenMoji-License` / `X-OpenMoji-Attribution` 头与 `attribution` 字段，调用方须在前端署名「Emoji 素材来自 OpenMoji」。
+- 消费方：换图 H5（`edp_html/edp_html/h5-huantu`）的「Emoji 表情」类目，经 `CREATOR_API_BASE`（默认 `http://127.0.0.1:8104`）调用。
+- 环境变量 `OPENMOJI_NETWORK_REFRESH=1` 可在启动时重新联网拉取并回写元数据（默认用本地文件）。
+
 ## 已迁移的完整 S3 产品
 
 - `apps/content-console-cn/`：原 `dual/` 完整国内 PC 双屏后台
