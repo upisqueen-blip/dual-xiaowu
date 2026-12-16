@@ -781,6 +781,15 @@ def mobile_pomodoro_action(device_id: str, action: str,
 
     store.save_pomodoro_session(session)
     store.set_pending_refresh(device_id, True)
+    # 碰一下配置版本（updated_at）：固件每分钟比对 dual-config 版本号，变了就刷新双屏，
+    # 这样开始/暂停/停止后最迟 1 分钟屏上就跟着变，不必等默认 30 分钟周期。
+    try:
+        row = store.get_content_config(device_id)
+        payload = (row or {}).get("config")
+        if isinstance(payload, dict) and payload:
+            store.save_content_config(device_id, payload)
+    except Exception:  # noqa: BLE001
+        pass
     store.audit(user_id, f"pomodoro.{action}", device_id,
                 {"phase": session.get("phase"), "preset": session.get("preset_key")})
     return _pomodoro_payload(device_id)

@@ -286,7 +286,9 @@ def view(session: dict[str, Any] | None, now: datetime | None = None) -> dict[st
     cycle = max(1, int(session.get("cycle_index") or 1))
     cycle_total = max(1, int(preset.get("long_break_after") or 4))
 
-    if status == PAUSED:
+    if status == IDLE:
+        phase_label = "未开始"
+    elif status == PAUSED:
         phase_label = "已暂停"
     elif over:
         phase_label = "专注结束" if phase == FOCUS else "休息结束"
@@ -298,10 +300,10 @@ def view(session: dict[str, Any] | None, now: datetime | None = None) -> dict[st
         next_label = (f"长休息 {int(preset.get('long_break_s') or 0) // 60} 分钟"
                       if is_long_next else
                       f"休息 {int(preset.get('short_break_s') or 0) // 60} 分钟")
-        over_hint = f"该休息了 · {next_label}"
+        over_hint = "按 OK 进入休息"
     else:
         next_label = f"回到专注 {int(preset.get('focus_s') or 0) // 60} 分钟"
-        over_hint = "该回到专注了"
+        over_hint = "按 OK 回到专注"
 
     return {
         "status": status,
@@ -328,10 +330,12 @@ def view(session: dict[str, Any] | None, now: datetime | None = None) -> dict[st
 def screen_a(v: dict[str, Any]) -> dict[str, Any]:
     """A 屏（黑白）：一屏一个焦点，字号最大，每分钟只变一个数字。"""
     if v["status"] == IDLE:
-        return {"kicker": "番茄钟", "title": v["preset_name"], "clock": "--:--",
-                "cycle": "在手机上点开始", "hint": f"{v['duration_s'] // 60} 分钟一组"}
+        # 空闲时直接显示设定的专注时长（如 45:00），让用户一眼确认预设有没有配对；
+        # 计时器要到按 OK 开始后才走。
+        return {"kicker": "番茄钟", "title": v["preset_name"], "clock": v["clock"],
+                "cycle": "按 OK 开始专注", "hint": "+ / - 换预设"}
     if v["status"] == PAUSED:
-        hint = "点击继续"
+        hint = "按 OK 继续"
     elif v["over"]:
         hint = v["over_hint"]
     else:
