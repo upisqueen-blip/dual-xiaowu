@@ -6,3 +6,7 @@ python-multipart>=0.0.20
 cryptography>=42,<46
 python-dotenv>=1.0,<2
 qrcode~=7.4
+# 传统文化场景排盘：四柱八字（lunar-python，MIT）+ 紫微斗数（iztro-py，MIT），
+# 都是纯 Python、无外部服务，装上即可离线出盘。
+lunar_python>=1.4.8,<2
+iztro-py>=0.5,<1
