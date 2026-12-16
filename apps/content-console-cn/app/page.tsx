@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bell, BookOpen, Boxes, CalendarDays, Check, ChevronDown, CircleUserRound, Cloud, CloudRain, CloudSnow, CloudSun, Sun, Code2, Cpu,   Home,
   AudioLines, History, KeyRound, LayoutDashboard, Link2, ListChecks, LoaderCircle, LogOut, MessageSquare, Mic, MonitorCog, MoreHorizontal,
-  NotebookPen, Play, Plus, RefreshCw, Save, ScanText, Settings2, ShieldCheck, Sparkles, Square, StickyNote, Trash2, UserCog, Users,
+  NotebookPen, Pause, Play, Plus, RefreshCw, Save, ScanText, Settings2, ShieldCheck, SkipForward, Sparkles, Square, StickyNote, Timer, Trash2, UserCog, Users,
   Image as ImageIcon,
   WalletCards, Truck, Wifi, X, Compass, Lock, LogIn,
   Coins, TrendingUp,
@@ -13,10 +13,19 @@ import { api, authHeaders, BASE_PATH, clearToken, getToken, setToken } from "@/l
 import { formatCapacity, resolveTfCapacity, tfStatusNote } from "@/lib/tf-capacity";
 
 type SceneKey = string;
-type NavKey = "dashboard" | "scenes" | "screens" | "content" | "apps" | "financeStocks" | "devices" | "members" | "profile" | "connectors" | "settings" | "guide";
+type NavKey = "dashboard" | "scenes" | "screens" | "content" | "apps" | "financeStocks" | "devices" | "members" | "profile" | "settings" | "guide";
 // 番茄钟参数：与后端 pomodoro.Preset 字段一一对应，缺省项由后端回落到内置预设。
 type PomodoroPreset = { key?: string; name?: string; focus_minutes?: number; short_break_minutes?: number; long_break_minutes?: number; long_break_after?: number };
 type ScreenConfig = { title: string; source: string; refresh: string; modules: string[]; mode?: string; appId?: string; preset?: PomodoroPreset };
+// 「已上线应用」目录条目：开发者 ISV 应用（mode=published-app）与平台内置接入
+// （builtin=true，mode 直接是双屏模式如 pomodoro）共用一套列表。
+type PublishedApp = {
+  app_id: string; name: string; description: string; scene: string; preview_url: string;
+  mode?: string; builtin?: boolean;
+  titles?: { a?: string; b?: string };
+  modules?: { a?: string[]; b?: string[] };
+  refresh?: string; refresh_b?: string;
+};
 // 屏幕规格：两块屏尺寸一致（同一块 PCB 的两个座），但面板色数各自独立——
 // 允许 A 黑白 + B 四色、A 三色 + B 三色这类组合。色数只影响后端出图版式。
 type ScreenSpec = { size: "4.2" | "5.83"; aColors: 2 | 3 | 4; bColors: 2 | 3 | 4 };
@@ -45,11 +54,11 @@ type User = { user_id: number; username: string };
 type Device = { mac: string; nickname?: string; role?: string; status?: string; is_online?: boolean; last_seen?: string; owner?: string | null };
 
 const presetScenes: Record<string, Scene> = {
-  // 出厂默认场景：设备还没配任何内容时，A 屏小悟今日首页 + B 屏本地天气。
+  // 出厂默认场景：设备还没配任何内容时，A 屏时钟（大号时间，每分钟整点局刷）+ B 屏本地天气。
   // 放在第一位，场景中心第一张卡片就是它。
   system: {
-    name: "系统", eyebrow: "默认场景", icon: "系", desc: "开箱即用：A 屏小悟今日（日期/今日安排/电量）、B 屏本地天气，也能播 TF 卡相册",
-    a: { title: "小悟今日", source: "设备数据", refresh: "随双屏刷新", mode: "xiaowu-today", modules: ["日期星期", "今日安排", "电量", "尾号"] },
+    name: "系统", eyebrow: "默认场景", icon: "系", desc: "开箱即用：A 屏时钟（大号时间每分钟局刷）、B 屏本地天气，也能播 TF 卡相册",
+    a: { title: "时钟", source: "设备时钟", refresh: "每 1 分钟", mode: "clock", modules: ["时间", "日期星期", "供电/电量"] },
     b: { title: "本地天气", source: "和风天气（按城市）", refresh: "每 30 分钟", mode: "weather", modules: ["实时天气", "三日预报", "日出日落", "生活提示"] },
   },
   family: {
@@ -183,8 +192,6 @@ const navItems: { key: NavKey; label: string; icon: typeof Home; auth?: boolean 
   { key: "content", label: "内容管理", icon: NotebookPen },
   { key: "apps", label: "已上线应用", icon: Boxes },
   { key: "devices", label: "设备管理", icon: Cpu, auth: true },
-  { key: "members", label: "共享成员", icon: Users, auth: true },
-  { key: "connectors", label: "连接器", icon: Link2, auth: true },
   { key: "profile", label: "个人信息", icon: UserCog, auth: true },
   { key: "settings", label: "系统配置", icon: Settings2, auth: true },
   { key: "guide", label: "配置引导", icon: Compass },
@@ -438,7 +445,7 @@ export default function DualConsole() {
     });
   }
 
-  function buildPayload() {
+  function buildPayload(configOverride: Record<string, { a: ScreenConfig; b: ScreenConfig }> = config) {
     // `colors` 继续写 B 屏色数：旧后端/小程序/第三方只认这个字段，必须保持语义不变；
     // aColors/bColors 是新字段，供后端分别决定 A/B 两块屏的版式。
     const screenPayload = {
@@ -452,7 +459,7 @@ export default function DualConsole() {
     const effectiveContent = sceneKey === "fate" && basicBirth && !(content.fateProfile || {}).birth
       ? { ...content, fateProfile: fateProfileFromBasic(archive.basic) }
       : content;
-    return { version: 1, sceneKey, config, content: effectiveContent, screen: screenPayload, deviceMac: selectedDevice?.mac || "", savedAt: new Date().toISOString() };
+    return { version: 1, sceneKey, config: configOverride, content: effectiveContent, screen: screenPayload, deviceMac: selectedDevice?.mac || "", savedAt: new Date().toISOString() };
   }
   async function saveConfiguration() {
     const payload = buildPayload();
@@ -501,18 +508,89 @@ export default function DualConsole() {
     }
   }
 
-  async function assignPublishedApp(screen: "a" | "b", app: { app_id: string; name: string; preview_url: string }) {
-    updateScreen(screen, {
+  // 内容管理「番茄钟」tab：把当前场景的 A/B 双屏都切到番茄钟并下发。
+  // 直接用本地拼好的 nextConfig 落库，避免 setConfig 异步导致保存到旧配置。
+  async function showPomodoroOnScreen() {
+    const cur = config[sceneKey];
+    const nextScene: { a: ScreenConfig; b: ScreenConfig } = {
+      a: { ...cur.a, mode: "pomodoro", title: "专注番茄", source: "番茄钟（内容管理）", refresh: "每 1 分钟",
+           modules: ["阶段", "倒计时", "第几轮", "起止时刻"] },
+      b: { ...cur.b, mode: "pomodoro", title: "今日专注统计", source: "番茄钟（内容管理）", refresh: "每 30 分钟",
+           modules: ["今日番茄数", "专注时长", "进度条", "下一步提示"] },
+    };
+    const nextConfig = { ...config, [sceneKey]: nextScene };
+    setConfig(nextConfig);
+    const payload = buildPayload(nextConfig);
+    localStorage.setItem("xiaowu_dual_config", JSON.stringify(payload));
+    setSavedAt(new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }));
+    if (!selectedDevice || !getToken()) {
+      notify("已把双屏切到番茄钟（本地预览），登录并选择设备后才会下发到屏幕");
+      return;
+    }
+    try {
+      await api(`/api/device/${encodeURIComponent(selectedDevice.mac)}/dual-config`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      });
+      markApplied();
+      notify("已把双屏切到番茄钟并下发：A 屏大字倒计时（每分钟快刷），B 屏今日专注统计（四色全刷，按自身周期 30 分钟）");
+    } catch (error) {
+      const msg = error instanceof Error && error.message ? error.message : "网络错误";
+      notify(`双屏切换失败：${msg}`);
+    }
+  }
+
+  async function assignPublishedApp(screen: "a" | "b", app: PublishedApp) {
+    const cur = config[sceneKey];
+    // 平台内置接入（如番茄钟）：直接映射成内置模式，而不是 published-app 卡片。
+    const isBuiltinMode = !!app.builtin && !!app.mode && app.mode !== "published-app";
+    // 番茄钟这类双屏配套内置接入：A/B 标题都有，点一次要同时把两块屏都切过去，
+    // 否则只设 A 屏会出现「A 番茄钟、B 还是旧命盘」的错配。
+    const isPair = isBuiltinMode && !!app.titles?.a && !!app.titles?.b;
+    const patchFor = (s: "a" | "b"): Partial<ScreenConfig> => isBuiltinMode ? {
+      mode: app.mode,
+      appId: undefined,
+      title: app.titles?.[s] || app.name,
+      source: `${app.name}（平台内置）`,
+      refresh: (s === "b" ? (app.refresh_b || app.refresh) : app.refresh) || "每 30 分钟",
+      modules: app.modules?.[s] || [],
+    } : {
       mode: "published-app",
       appId: app.app_id,
       title: app.name,
       source: app.preview_url,
       refresh: "每次唤醒",
       modules: [],
-    });
-    saveConfiguration();
-    notify(`已将「${app.name}」配置到 ${screen.toUpperCase()} 屏，正在下发到设备…`);
-    await applyToDevice();
+    };
+    const nextScene: { a: ScreenConfig; b: ScreenConfig } = isPair
+      ? { a: { ...cur.a, ...patchFor("a") }, b: { ...cur.b, ...patchFor("b") } }
+      : { ...cur, [screen]: { ...cur[screen], ...patchFor(screen) } };
+    const nextConfig = { ...config, [sceneKey]: nextScene };
+    setConfig(nextConfig);
+    // 用 nextConfig 同步拼 payload，避免旧实现 setState 还没生效就保存/下发上一版配置。
+    const payload = buildPayload(nextConfig);
+    localStorage.setItem("xiaowu_dual_config", JSON.stringify(payload));
+    setSavedAt(new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }));
+    const label = isPair ? "A/B 双屏" : screen.toUpperCase();
+    if (!selectedDevice || !getToken()) {
+      notify(isBuiltinMode
+        ? `已在本地将「${app.name}」设为 ${label}（登录并选择设备后才会下发到屏幕）`
+        : `已在本地将「${app.name}」配置到 ${label} 屏（登录并选择设备后才会下发）`);
+      return;
+    }
+    try {
+      await api(`/api/device/${encodeURIComponent(selectedDevice.mac)}/dual-config`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      });
+      markApplied();
+      notify(isBuiltinMode
+        ? (isPair
+          ? `已将「${app.name}」设到 A/B 双屏并下发（A 屏 ${app.titles?.a || app.name} / B 屏 ${app.titles?.b || app.name}），设备最迟 1 分钟内刷新`
+          : `已将「${app.name}」设为 ${label} 并下发（${app.titles?.[screen] || app.name}），设备最迟 1 分钟内刷新`)
+        : `已将「${app.name}」配置到 ${label} 屏，已下发到设备`);
+    } catch (error) {
+      const msg = error instanceof Error && error.message ? error.message : "网络错误";
+      notify(`「${app.name}」已保存到本地，但下发失败：${msg}`);
+    }
   }
 
   function logout() {
@@ -525,16 +603,16 @@ export default function DualConsole() {
     else if (i === 2) { setNav("scenes"); }
   }
 
-  const title = { dashboard: "设备总览", scenes: "场景中心", screens: "双屏配置", content: "内容管理", apps: "已上线应用", financeStocks: "理财自选", devices: "设备管理", members: "共享成员", connectors: "连接器", profile: "个人信息", settings: "系统配置", guide: "配置引导" }[nav];
+  const title = { dashboard: "设备总览", scenes: "场景中心", screens: "双屏配置", content: "内容管理", apps: "已上线应用", financeStocks: "理财自选", devices: "设备管理", members: "设备管理", profile: "个人信息", settings: "系统配置", guide: "配置引导" }[nav];
 
   return (
     <div className="shell">
       <aside className="sidebar">
-        <div className="brand"><img className="brand-mark xw-header-logo" src={`${BASE_PATH}/logo-header.png`} alt="小悟 AI"/></div>
+        <div className="brand"><img className="brand-mark xw-header-logo" src={`${BASE_PATH}/xiaowuai-logo-horizontal.svg`} alt="小悟 AI"/></div>
         <div className="nav-label">工作台</div>
         <nav>
           {visibleNav.map((item) => <button key={item.key} className={nav === item.key ? "active" : ""} onClick={() => setNav(item.key)}><item.icon size={18}/>{item.label}{item.key === "devices" && devices.length > 0 ? <em>{devices.length}</em> : null}</button>)}
-          {!user && hiddenNavCount > 0 ? <button className="nav-note" onClick={() => setAuthOpen(true)}><Lock size={13}/><span>设备管理、共享成员等 {hiddenNavCount} 项<br/>登录后可用</span></button> : null}
+          {!user && hiddenNavCount > 0 ? <button className="nav-note" onClick={() => setAuthOpen(true)}><Lock size={13}/><span>设备管理、系统配置等 {hiddenNavCount} 项<br/>登录后可用</span></button> : null}
           <a className="developer-link" href={developerCenterUrl}><Code2 size={18}/>开发者中心</a>
         </nav>
         <div className="sidebar-foot">
@@ -562,14 +640,13 @@ export default function DualConsole() {
           {!loading && nav === "dashboard" ? <Dashboard user={user} devices={devices} sceneKey={sceneKey} selectedDevice={selectedDevice} setNav={setNav} openAuth={() => setAuthOpen(true)} openPair={() => setPairOpen(true)} scenePicked={scenePicked} appliedAt={appliedAt} aRefresh={config[sceneKey]?.a?.refresh || ""} bRefresh={config[sceneKey]?.b?.refresh || ""} /> : null}
           {!loading && nav === "scenes" ? <SceneCenter selected={sceneKey} choose={chooseScene} openConfig={() => setNav("screens")} onAssign={assignPublishedApp} hasDevice={!!selectedDevice} notify={notify} customSceneKeys={customSceneKeys} onCreate={createUserScene} onDelete={deleteUserScene} loggedIn={!!user} archive={archive} onFixArchive={fixArchive} /> : null}
           {!loading && nav === "screens" ? <ScreenEditor scene={scene} sceneKey={sceneKey} value={config[sceneKey]} update={updateScreen} save={saveConfiguration} savedAt={savedAt} content={content} apply={applyToDevice} hasDevice={!!selectedDevice} deviceMac={selectedDevice?.mac || ""} screen={screen} setScreen={setScreen} archive={archive} onFixArchive={fixArchive} /> : null}
-          {!loading && nav === "content" ? <ContentStudio content={content} setContent={setContent} save={saveConfiguration} savedAt={savedAt} notify={notify} apply={applyToDevice} hasDevice={!!selectedDevice} deviceMac={selectedDevice?.mac || ""} screen={screen} sceneKey={sceneKey} aMode={config[sceneKey].a.mode || defaultMode(sceneKey, "a")} bMode={config[sceneKey].b.mode || defaultMode(sceneKey, "b")} user={user} device={selectedDevice} archive={archive} onFixArchive={fixArchive} /> : null}
-          {!loading && nav === "apps" ? <PublishedApps onAssign={assignPublishedApp} hasDevice={!!selectedDevice} notify={notify} /> : null}
+          {!loading && nav === "content" ? <ContentStudio content={content} setContent={setContent} save={saveConfiguration} savedAt={savedAt} notify={notify} apply={applyToDevice} hasDevice={!!selectedDevice} deviceMac={selectedDevice?.mac || ""} screen={screen} sceneKey={sceneKey} aMode={config[sceneKey].a.mode || defaultMode(sceneKey, "a")} bMode={config[sceneKey].b.mode || defaultMode(sceneKey, "b")} user={user} device={selectedDevice} archive={archive} onFixArchive={fixArchive} showPomodoroOnScreen={showPomodoroOnScreen} /> : null}
+          {!loading && nav === "apps" ? <PublishedApps onAssign={assignPublishedApp} hasDevice={!!selectedDevice} notify={notify} screen={screen} deviceMac={selectedDevice?.mac || ""} sceneKey={sceneKey} /> : null}
           {!loading && nav === "guide" ? <ConfigGuide onStep={handleGuideStep} /> : null}
           {!loading && nav === "financeStocks" ? <FinanceWatchlist user={user} notify={notify} device={selectedDevice} /> : null}
           {!loading && nav === "devices" ? <DeviceManager devices={devices} user={user} refresh={loadDevices} openAuth={() => setAuthOpen(true)} openPair={() => setPairOpen(true)} notify={notify} choose={(mac) => { setDeviceMac(mac); setNav("screens"); }} /> : null}
-          {!loading && nav === "members" ? <MembersPanel device={selectedDevice} user={user} notify={notify} /> : null}
+          {!loading && nav === "members" ? <DeviceManager devices={devices} user={user} refresh={loadDevices} openAuth={() => setAuthOpen(true)} openPair={() => setPairOpen(true)} notify={notify} choose={(mac) => { setDeviceMac(mac); setNav("screens"); }} /> : null}
           {!loading && nav === "profile" ? <ProfilePanel user={user} notify={notify} content={content} setContent={setContent} save={saveConfiguration} apply={applyToDevice} hasDevice={!!selectedDevice} archive={archive} setArchive={setArchive} focus={archiveFocus} /> : null}
-          {!loading && nav === "connectors" ? <ConnectorsPanel user={user} notify={notify} /> : null}
           {!loading && nav === "settings" ? <ServiceConfigPanel user={user} notify={notify} /> : null}
         </div>
       </main>
@@ -1039,19 +1116,19 @@ function FinancePortfolio({ notify, device }: { notify: (m: string) => void; dev
 
 function SceneCenter({ selected, choose, openConfig, onAssign, hasDevice, notify, customSceneKeys, onCreate, onDelete, loggedIn, archive, onFixArchive }: {
   selected: SceneKey; choose: (k: SceneKey) => void; openConfig: () => void;
-  onAssign: (s: "a" | "b", app: { app_id: string; name: string; preview_url: string }) => Promise<void>;
+  onAssign: (s: "a" | "b", app: PublishedApp) => Promise<void>;
   hasDevice: boolean; notify: (m: string) => void; customSceneKeys: string[];
   onCreate: (data: { name: string; eyebrow?: string; desc?: string; icon?: string }) => Promise<void>;
   onDelete: (key: string) => Promise<void>; loggedIn: boolean;
   archive: UserArchive; onFixArchive: (s: ArchiveSection) => void;
 }) {
-  const [apps, setApps] = useState<{ app_id: string; name: string; description: string; scene: string; preview_url: string }[]>([]);
+  const [apps, setApps] = useState<PublishedApp[]>([]);
   const [appErr, setAppErr] = useState("");
   const [busy, setBusy] = useState("");
   const [creating, setCreating] = useState(false);
   const [form, setForm] = useState({ name: "", eyebrow: "", desc: "", icon: "自" });
   useEffect(() => {
-    api<{ apps: { app_id: string; name: string; description: string; scene: string; preview_url: string }[] }>("/api/published-apps")
+    api<{ apps: PublishedApp[] }>("/api/published-apps")
       .then((r) => setApps(r.apps || []))
       .catch((e) => setAppErr((e as Error).message));
   }, []);
@@ -1059,10 +1136,10 @@ function SceneCenter({ selected, choose, openConfig, onAssign, hasDevice, notify
   const needSection = archiveSectionFor(selected);
   const isCustom = customSceneKeys.includes(selected);
   // 用户自定义场景与预设「自由组合」(custom) 画布都展示全部已上线应用，供手动编排；
-  // 其余预设场景则按应用提交时归属的 scene 标签过滤。
+  // 平台内置接入（如番茄钟）对任意场景可用；其余预设场景按应用提交时的 scene 过滤。
   const showAllApps = isCustom || selected === "custom";
-  const sceneApps = showAllApps ? apps : apps.filter((a) => a.scene === selected);
-  const assign = (s: "a" | "b", app: { app_id: string; name: string; preview_url: string }) => {
+  const sceneApps = showAllApps ? apps : apps.filter((a) => a.builtin || a.scene === selected);
+  const assign = (s: "a" | "b", app: PublishedApp) => {
     setBusy(app.app_id + s);
     onAssign(s, app).finally(() => setBusy(""));
   };
@@ -1112,7 +1189,7 @@ function SceneCenter({ selected, choose, openConfig, onAssign, hasDevice, notify
         <p className="muted" style={{ fontSize: 12, lineHeight: 1.6, margin: "0 0 14px" }}>
           {showAllApps
             ? "本场景可手动编排任意已上线应用：点击下方按钮即可把应用配置到 A/B 屏，设备下次唤醒会渲染该应用的 e-ink 卡片（扫码在手机打开完整交互）。"
-            : `仅显示属于「${current.name}」场景的已上线应用（应用提交时归属的 scene=${selected}）。点击即可配置到 A/B 屏。`}
+            : `仅显示属于「${current.name}」场景的已上线应用（应用提交时归属的 scene=${selected}），以及任意场景可用的平台内置接入（如番茄钟）。点击即可配置到 A/B 屏。`}
         </p>
         {appErr ? <p className="form-error">{appErr}</p> :
           sceneApps.length === 0 ? (
@@ -1122,14 +1199,20 @@ function SceneCenter({ selected, choose, openConfig, onAssign, hasDevice, notify
               {sceneApps.map((a) => (
                 <article key={a.app_id} className="app-card">
                   <div className="app-card-main">
-                    <span className="app-badge">已上线</span><span className="app-badge isv">ISV提供</span><span className="app-badge isv">ISV提供</span>
+                    <span className="app-badge">已上线</span><span className="app-badge isv">{a.builtin ? "平台内置" : "ISV提供"}</span>
                     <h3>{a.name}</h3>
                     <code>{a.app_id} · {a.scene}</code>
                     <p>{a.description || "暂无说明"}</p>
                   </div>
                   <div className="app-actions">
-                    <button className="button sm" disabled={!hasDevice || busy === a.app_id + "a"} onClick={() => assign("a", a)}>设为 A 屏</button>
-                    <button className="button sm soft" disabled={!hasDevice || busy === a.app_id + "b"} onClick={() => assign("b", a)}>设为 B 屏</button>
+                    {a.builtin && a.titles?.a && a.titles?.b ? (
+                      <button className="button sm primary" disabled={!hasDevice || busy === a.app_id + "both"} onClick={() => assign("a", a)}>设到 A/B 双屏</button>
+                    ) : (
+                      <>
+                        <button className="button sm" disabled={!hasDevice || busy === a.app_id + "a"} onClick={() => assign("a", a)}>设为 A 屏</button>
+                        <button className="button sm soft" disabled={!hasDevice || busy === a.app_id + "b"} onClick={() => assign("b", a)}>设为 B 屏</button>
+                      </>
+                    )}
                   </div>
                 </article>
               ))}
@@ -1165,43 +1248,84 @@ function useDualWeatherPreview(enabled: boolean, deviceMac: string, city: string
   return { weatherPreview, weatherLoading, weatherError };
 }
 
-function PublishedApps({ onAssign, hasDevice, notify }: {
-  onAssign: (s: "a" | "b", app: { app_id: string; name: string; preview_url: string }) => Promise<void>;
+function PublishedApps({ onAssign, hasDevice, notify, screen, deviceMac, sceneKey }: {
+  onAssign: (s: "a" | "b", app: PublishedApp) => Promise<void>;
   hasDevice: boolean; notify: (m: string) => void;
+  screen: ScreenSpec; deviceMac: string; sceneKey: SceneKey;
 }) {
-  const [apps, setApps] = useState<{ app_id: string; name: string; description: string; scene: string; preview_url: string }[]>([]);
+  const [apps, setApps] = useState<PublishedApp[]>([]);
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState("");
+  const [preview, setPreview] = useState("");
+  const [previewTick, setPreviewTick] = useState(0);
   useEffect(() => {
-    api<{ apps: { app_id: string; name: string; description: string; scene: string; preview_url: string }[] }>("/api/published-apps")
+    api<{ apps: PublishedApp[] }>("/api/published-apps")
       .then((r) => setApps(r.apps || []))
       .catch((e) => setErr((e as Error).message));
   }, []);
+  const previewUrl = (a: PublishedApp, kind: "a" | "b") => {
+    const persona = kind === "a" ? "DUAL_A" : "DUAL_B";
+    const colors = kind === "a" ? screen.aColors : screen.bColors;
+    const nonce = `&v=${previewTick}`;
+    if (a.builtin && a.mode && a.mode !== "published-app") {
+      const mode = encodeURIComponent(a.mode);
+      // 番茄钟按「已保存配置 + 空闲态」预览，避免设备上残留的旧会话把预览变成「专注结束 00:00」。
+      const idle = a.mode === "pomodoro" ? "&pomoPreview=1" : "";
+      return `${BASE_PATH}/api/preview?persona=${persona}&w=400&h=300&colors=${colors}&sceneKey=${encodeURIComponent(sceneKey)}&aMode=${mode}&bMode=${mode}${idle}&mac=${encodeURIComponent(deviceMac || "")}${nonce}`;
+    }
+    return `${BASE_PATH}/api/preview?persona=${persona}&w=400&h=300&colors=${colors}&appId=${encodeURIComponent(a.app_id)}${nonce}`;
+  };
+  const assign = (s: "a" | "b", a: PublishedApp) => {
+    setBusy(a.app_id + (a.builtin && a.titles?.a && a.titles?.b ? "both" : s));
+    onAssign(s, a).finally(() => setBusy(""));
+  };
   return (
     <div className="card-pad">
       <div className="section-heading"><span>PUBLISHED APPS</span><h3>已上线应用</h3></div>
       <p className="muted" style={{ fontSize: 12, lineHeight: 1.6, margin: "0 0 16px" }}>
-        把开发者已上线的应用配置到 A/B 屏。设备拉图时由后端生成 e-ink 卡片（应用名 + 简介 + 入口二维码），扫码即可在手机打开完整交互应用。
+        把已上线接入配置到 A/B 屏：平台内置接入（如番茄钟）直接映射成双屏模式，设备出实时内容；开发者 ISV 应用由后端生成 e-ink 卡片（应用名 + 简介 + 入口二维码），扫码即可在手机打开完整交互应用。点「预览」可先看 A/B 屏真实出图效果。
       </p>
       {err ? <p className="form-error">{err}</p> :
         apps.length === 0 ? (
           <div className="empty"><div><Boxes size={24} /></div><h2>暂无已上线应用</h2><p>开发者在「创作者中心」提交、管理员在「平台运营后台 → 贡献应用」审核通过后，会出现在这里。</p></div>
         ) : (
           <div className="app-list">
-            {apps.map((a) => (
+            {apps.map((a) => {
+              const isPair = !!a.builtin && !!a.titles?.a && !!a.titles?.b;
+              return (
               <article key={a.app_id} className="app-card">
                 <div className="app-card-main">
-                  <span className="app-badge">已上线</span><span className="app-badge isv">ISV提供</span>
+                  <span className="app-badge">已上线</span><span className="app-badge isv">{a.builtin ? "平台内置" : "ISV提供"}</span>
                   <h3>{a.name}</h3>
                   <code>{a.app_id} · {a.scene}</code>
                   <p>{a.description || "暂无说明"}</p>
                 </div>
+                {preview === a.app_id ? (
+                  <div className="app-preview">
+                    <figure>
+                      <img src={previewUrl(a, "a")} alt={`${a.name} A 屏预览`} />
+                      <figcaption>A 屏 · {panelColorName(screen.aColors)}</figcaption>
+                    </figure>
+                    <figure>
+                      <img src={previewUrl(a, "b")} alt={`${a.name} B 屏预览`} />
+                      <figcaption>B 屏 · {panelColorName(screen.bColors)}</figcaption>
+                    </figure>
+                  </div>
+                ) : null}
                 <div className="app-actions">
-                  <button className="button sm" disabled={!hasDevice || busy === a.app_id + "a"} onClick={() => { setBusy(a.app_id + "a"); onAssign("a", a).finally(() => setBusy("")); }}>设为 A 屏</button>
-                  <button className="button sm soft" disabled={!hasDevice || busy === a.app_id + "b"} onClick={() => { setBusy(a.app_id + "b"); onAssign("b", a).finally(() => setBusy("")); }}>设为 B 屏</button>
+                  <button className="button sm soft" onClick={() => { if (preview === a.app_id) { setPreview(""); } else { setPreviewTick(Date.now()); setPreview(a.app_id); } }}>{preview === a.app_id ? "收起预览" : "预览"}</button>
+                  {isPair ? (
+                    <button className="button sm primary" disabled={!hasDevice || busy === a.app_id + "both"} onClick={() => assign("a", a)}>设到 A/B 双屏</button>
+                  ) : (
+                    <>
+                      <button className="button sm" disabled={!hasDevice || busy === a.app_id + "a"} onClick={() => assign("a", a)}>设为 A 屏</button>
+                      <button className="button sm soft" disabled={!hasDevice || busy === a.app_id + "b"} onClick={() => assign("b", a)}>设为 B 屏</button>
+                    </>
+                  )}
                 </div>
               </article>
-            ))}
+              );
+            })}
           </div>
         )}
     </div>
@@ -1268,7 +1392,7 @@ function ConfigGuide({ onStep }: { onStep: (i: number) => void }) {
             </g>
           );
         })}
-        <text x={320} y={842} textAnchor="middle" fontSize={12} fill="#9aa5b1">提示：场景中心配置时会从「已上线应用」按场景筛选可添加的内容。</text>
+        <text x={320} y={842} textAnchor="middle" fontSize={12} fill="#9aa5b1">提示：第三方接入 / API 统一走开放平台（开发者中心）；场景中心从「已上线应用」按场景筛选内容。</text>
       </svg>
     </div>
   );
@@ -1278,7 +1402,7 @@ function ScreenEditor({ scene, sceneKey, value, update, save, savedAt, content, 
   const { weatherPreview, weatherLoading, weatherError } = useDualWeatherPreview(sceneKey === "family" && value.a.mode === "family-weather", deviceMac, content.weatherCity);
   return <>
     <div className="page-intro row"><div><span className="kicker">{scene.name.toUpperCase()} SCENE</span><h2>{scene.name}场景 · 双屏配置</h2><p>A 屏负责快速文字信息，B 屏负责彩色结构与图像。</p></div><div className="save-state"><ShieldCheck size={17}/>{savedAt ? `模式保存于 ${savedAt}` : "配置尚未保存"}</div></div>
-    <ScreenSettings value={screen} onChange={setScreen} sceneKey={sceneKey} aMode={value.a.mode || defaultMode(sceneKey, "a")} bMode={value.b.mode || defaultMode(sceneKey, "b")} deviceMac={deviceMac} />
+    <ScreenSettings value={screen} onChange={setScreen} sceneKey={sceneKey} aMode={value.a.mode || defaultMode(sceneKey, "a")} bMode={value.b.mode || defaultMode(sceneKey, "b")} aPreset={value.a.preset} bPreset={value.b.preset} deviceMac={deviceMac} />
     <ArchiveNeedBanner section={archiveSectionFor(sceneKey, [value.a.mode || defaultMode(sceneKey, "a"), value.b.mode || defaultMode(sceneKey, "b")])} archive={archive} onFix={onFixArchive} />
     <div className="editor-grid">
       <ScreenForm kind="a" sceneKey={sceneKey} value={value.a} onChange={(p) => update("a", p)} archive={archive} onFixArchive={onFixArchive}/>
@@ -1291,7 +1415,7 @@ function ScreenEditor({ scene, sceneKey, value, update, save, savedAt, content, 
   </>;
 }
 
-function ScreenSettings({ value, onChange, sceneKey, aMode, bMode, deviceMac }: { value: ScreenSpec; onChange: (s: ScreenSpec) => void; sceneKey: SceneKey; aMode: string; bMode: string; deviceMac: string }) {
+function ScreenSettings({ value, onChange, sceneKey, aMode, bMode, aPreset, bPreset, deviceMac }: { value: ScreenSpec; onChange: (s: ScreenSpec) => void; sceneKey: SceneKey; aMode: string; bMode: string; aPreset?: PomodoroPreset; bPreset?: PomodoroPreset; deviceMac: string }) {
   const colorNote = (colors: number) => colors === 2
     ? "黑白双色：无彩色强调，全部信息用黑/白网点表达。"
     : colors === 3
@@ -1302,13 +1426,30 @@ function ScreenSettings({ value, onChange, sceneKey, aMode, bMode, deviceMac }: 
   // 预览仍会按设备里残留的 sceneKey 出图（例如上次停在理财，B 屏一直是板块动向）；
   // mac 只用于取该设备的真实内容数据（日程/待办/自选股），不决定版式。
   // 两块屏各按自己的色数渲染：A 读 aColors、B 读 bColors。
-  const liveQuery = (persona: "DUAL_A" | "DUAL_B", colors: number, mode: string) => [
-    `persona=${persona}&w=400&h=300&colors=${colors}&forceColors=${colors}`,
-    `sceneKey=${encodeURIComponent(sceneKey)}`,
-    `${persona === "DUAL_A" ? "aMode" : "bMode"}=${encodeURIComponent(mode)}`,
-    deviceMac ? `mac=${encodeURIComponent(deviceMac)}` : "",
-    `v=${colors}-${encodeURIComponent(sceneKey)}-${encodeURIComponent(mode)}`,
-  ].filter(Boolean).join("&");
+  // 番茄钟：按当前表单预设画「空闲待开始」，不能读设备残留旧会话（否则永远显示「专注结束 00:00」）。
+  const pomoQuery = (preset?: PomodoroPreset) => {
+    const p = preset || {};
+    const q = [
+      "pomoPreview=1",
+      `pomoKey=${encodeURIComponent(p.key || "focus")}`,
+      `pomoName=${encodeURIComponent(p.name || "专注")}`,
+      `pomoFocus=${typeof p.focus_minutes === "number" ? p.focus_minutes : 25}`,
+      `pomoShort=${typeof p.short_break_minutes === "number" ? p.short_break_minutes : 5}`,
+      `pomoLong=${typeof p.long_break_minutes === "number" ? p.long_break_minutes : 20}`,
+      `pomoAfter=${typeof p.long_break_after === "number" ? p.long_break_after : 4}`,
+    ].join("&");
+    return `&${q}&v=${encodeURIComponent(`${p.key || "focus"}-${p.focus_minutes || 25}-${p.short_break_minutes || 5}-${p.long_break_minutes || 20}-${p.long_break_after || 4}`)}`;
+  };
+  const liveQuery = (persona: "DUAL_A" | "DUAL_B", colors: number, mode: string) => {
+    const base = [
+      `persona=${persona}&w=400&h=300&colors=${colors}&forceColors=${colors}`,
+      `sceneKey=${encodeURIComponent(sceneKey)}`,
+      `${persona === "DUAL_A" ? "aMode" : "bMode"}=${encodeURIComponent(mode)}`,
+      deviceMac ? `mac=${encodeURIComponent(deviceMac)}` : "",
+      `v=${colors}-${encodeURIComponent(sceneKey)}-${encodeURIComponent(mode)}`,
+    ].filter(Boolean).join("&");
+    return mode === "pomodoro" ? base + pomoQuery(persona === "DUAL_A" ? aPreset : bPreset) : base;
+  };
   const aSrc = `${BASE_PATH}/api/preview?${liveQuery("DUAL_A", value.aColors, aMode)}`;
   const bSrc = `${BASE_PATH}/api/preview?${liveQuery("DUAL_B", value.bColors, bMode)}`;
   const aName = panelColorName(value.aColors);
@@ -1356,9 +1497,10 @@ function ScreenSettings({ value, onChange, sceneKey, aMode, bMode, deviceMac }: 
 }
 
 const SCENE_MODES: Record<SceneKey, { a: { key: string; label: string }[]; b: { key: string; label: string }[] }> = {
-  // 系统场景：出厂默认。A 屏小悟今日首页（日常态）或欢迎页（配网引导），B 屏天气或相册。
+  // 系统场景：出厂默认。A 屏时钟（每分钟局刷）/ 小悟今日首页 / 欢迎页（配网引导），B 屏天气或相册。
   system: {
     a: [
+      { key: "clock", label: "时钟（大号时间，每分钟局刷）" },
       { key: "xiaowu-today", label: "小悟今日（日期 + 今日安排 + 电量）" },
       { key: "welcome", label: "产品引导（一体双屏介绍）" },
       { key: "notes", label: "便签" },
@@ -1462,28 +1604,257 @@ function PomodoroConfig({ value, onChange }: { value?: PomodoroPreset; onChange:
       <label>长休分钟<input type="number" min={1} max={120} value={num("long_break_minutes", 20)} onChange={(e) => setNum("long_break_minutes", e.target.value)}/></label>
       <label>几轮后长休<input type="number" min={1} max={12} value={num("long_break_after", 4)} onChange={(e) => setNum("long_break_after", e.target.value)}/></label>
     </div>
-    <p className="tt-hint">A 屏出阶段与剩余分钟，B 屏出今日番茄数与进度。开始 / 暂停 / 跳过在手机端操作——墨水屏不做秒级倒计时，所以屏上不放按钮。</p>
+    <p className="tt-hint">A 屏出阶段与倒计时（黑白快刷每分钟跳一次数字），B 屏出今日已完成番茄数与累计时长（还没完成过就是 0，设置的专注分钟数体现在 A 屏与轮次/休息提示上）。在内容管理「番茄钟」、手机端，或设备上按 OK 都能开始 / 暂停 / 继续；长按 OK 结束本轮并返回首页；空闲时按 +/- 切换预设。</p>
+  </div>;
+}
+
+// ===== 番茄钟（内容管理 tab）：启动 / 暂停 / 跳过 / 停止 + 实时倒计时 =====
+// 会话只有绝对时间戳，剩余时间由「拉取时刻 + 本地流逝」推算，每 15 秒向
+// /api/device/{mac}/pomodoro 对齐一次，多端同时开着也不会各走各的。
+type PomodoroView = {
+  status: "idle" | "running" | "paused";
+  phase: "focus" | "short_break" | "long_break";
+  phase_label: string;
+  preset_name: string;
+  remaining_s: number;
+  duration_s: number;
+  clock: string;
+  elapsed_s: number;
+  progress: number;
+  over: boolean;
+  cycle_index: number;
+  cycle_total: number;
+  started_at?: string | null;
+  end_at?: string | null;
+  window: string;
+  next_label: string;
+  over_hint: string;
+};
+type PomodoroPayload = {
+  device_id: string;
+  state: PomodoroView;
+  stats: { focus_count?: number; focus_seconds?: number };
+  presets: { key: string; name: string; focus_minutes: number; short_break_minutes: number; long_break_minutes: number; long_break_after: number; hint?: string }[];
+};
+type PomodoroDraft = { key: string; name: string; focus_minutes: number; short_break_minutes: number; long_break_minutes: number; long_break_after: number };
+const POMODORO_DEFAULT_DRAFT: PomodoroDraft = { key: "focus", name: "专注", focus_minutes: 25, short_break_minutes: 5, long_break_minutes: 20, long_break_after: 4 };
+function fmtFocusDuration(seconds: number) {
+  const s = Math.max(0, Math.round(seconds || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (h && m) return `${h}h ${m}m`;
+  if (h) return `${h}h`;
+  return `${m} 分钟`;
+}
+
+function PomodoroStudio({ deviceMac, hasDevice, aMode, bMode, screen, sceneKey, notify, showOnScreen }: {
+  deviceMac: string; hasDevice: boolean; aMode: string; bMode: string; screen: ScreenSpec; sceneKey: SceneKey;
+  notify: (m: string) => void; showOnScreen: () => Promise<void>;
+}) {
+  const [data, setData] = useState<PomodoroPayload | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [syncedAt, setSyncedAt] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [busy, setBusy] = useState("");
+  const [switching, setSwitching] = useState(false);
+  const [draft, setDraft] = useState<PomodoroDraft>(POMODORO_DEFAULT_DRAFT);
+  const [previewKey, setPreviewKey] = useState(0);
+  const loggedIn = !!getToken();
+  const canTalk = !!deviceMac && loggedIn;
+
+  const load = useCallback(async () => {
+    if (!canTalk) return;
+    try {
+      const r = await api<PomodoroPayload>(`/api/device/${encodeURIComponent(deviceMac)}/pomodoro`);
+      setData(r); setSyncedAt(Date.now()); setLoadError("");
+    } catch (e) {
+      setLoadError(e instanceof Error ? e.message : "读取番茄钟失败");
+    }
+  }, [canTalk, deviceMac]);
+
+  useEffect(() => { setData(null); setLoadError(""); load(); }, [load]);
+  useEffect(() => {
+    if (!canTalk) return;
+    const tick = window.setInterval(() => setNowMs(Date.now()), 500);
+    const poll = window.setInterval(() => { if (!document.hidden) load(); }, 15000);
+    return () => { window.clearInterval(tick); window.clearInterval(poll); };
+  }, [canTalk, load]);
+
+  const view = data?.state;
+  const running = view?.status === "running" && !view.over;
+  const idle = !view || view.status === "idle";
+  const onScreen = aMode === "pomodoro" && bMode === "pomodoro";
+  const duration = view?.duration_s || draft.focus_minutes * 60;
+  let remaining = view ? view.remaining_s : draft.focus_minutes * 60;
+  if (view && running && syncedAt > 0) {
+    const drift = Math.max(0, Math.floor((nowMs - syncedAt) / 1000));
+    remaining = Math.max(0, (view.remaining_s || 0) - drift);
+  }
+  const clock = `${String(Math.floor(remaining / 60)).padStart(2, "0")}:${String(remaining % 60).padStart(2, "0")}`;
+  const pct = Math.max(0, Math.min(100, Math.round((1 - remaining / Math.max(1, duration)) * 100)));
+  const cycleIndex = view?.cycle_index || 1;
+  const cycleTotal = view?.cycle_total || draft.long_break_after;
+
+  async function act(action: "start" | "pause" | "resume" | "skip" | "stop") {
+    if (!canTalk) { notify("请先登录并选择一台设备"); return; }
+    setBusy(action);
+    try {
+      const body = action === "start" ? JSON.stringify({ preset: draft }) : "{}";
+      const r = await api<PomodoroPayload>(`/api/device/${encodeURIComponent(deviceMac)}/pomodoro/${action}`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body,
+      });
+      setData(r); setSyncedAt(Date.now()); setLoadError("");
+      const tips: Record<string, string> = {
+        start: `已开始专注 ${draft.focus_minutes} 分钟，屏幕最迟 1 分钟内切到倒计时`,
+        pause: "已暂停，倒计时冻结",
+        resume: "已继续计时",
+        skip: "已跳到下一阶段",
+        stop: "已停止本轮，屏幕回到未开始状态",
+      };
+      notify(tips[action]);
+      setPreviewKey((k) => k + 1);
+    } catch (e) {
+      notify(e instanceof Error ? e.message : "操作失败");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function switchScreen() {
+    setSwitching(true);
+    try { await showOnScreen(); setPreviewKey((k) => k + 1); }
+    finally { setSwitching(false); }
+  }
+
+  function pickPreset(key: string) {
+    const p = POMODORO_PRESETS.find((x) => x.key === key);
+    if (p) setDraft({ key: p.key, name: p.name, focus_minutes: p.focus, short_break_minutes: p.short, long_break_minutes: p.long, long_break_after: p.after });
+  }
+  function setNum(k: "focus_minutes" | "short_break_minutes" | "long_break_minutes" | "long_break_after", raw: string) {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return;
+    setDraft((prev) => ({ ...prev, [k]: Math.round(n), key: "custom", name: "自定义" }));
+  }
+  const previewUrl = (kind: "a" | "b") => {
+    const colors = kind === "b" ? screen.bColors : screen.aColors;
+    // 分钟级时间戳做缓存键：同一分钟内不重复拉图，跨分钟自动换一张新的倒计时。
+    const stamp = syncedAt > 0 ? Math.max(0, Math.floor((nowMs - syncedAt) / 60000)) : 0;
+    const params = [
+      `persona=${kind === "a" ? "DUAL_A" : "DUAL_B"}`,
+      "w=400", "h=300",
+      `colors=${colors}`, `forceColors=${colors}`,
+      `sceneKey=${encodeURIComponent(sceneKey)}`,
+      "aMode=pomodoro", "bMode=pomodoro",
+      deviceMac ? `mac=${encodeURIComponent(deviceMac)}` : "",
+      `v=${previewKey}-${stamp}`,
+    ].filter(Boolean).join("&");
+    return `${BASE_PATH}/api/preview?${params}`;
+  };
+
+  return <div className="pomo-studio">
+    {!loggedIn || !hasDevice ? <div className="pomo-banner warn"><Lock size={15}/>登录并选择一台设备后，才能在这里启动番茄钟并把倒计时投到屏幕上。</div> : null}
+    {loadError ? <div className="pomo-banner warn"><X size={15}/>{loadError}</div> : null}
+    <section className="pomo-card pomo-guide">
+      <div className="pomo-side-title"><Timer size={15}/>怎么用（设备三键）<small>只在双屏切到番茄钟时生效</small></div>
+      <div className="pomo-guide-grid">
+        <div><kbd>OK</kbd><b>开始 / 暂停 / 继续</b><span>空闲按 OK 开始专注；专注中按 OK 暂停；暂停按 OK 继续；时间到后按 OK 进入休息或回到专注。</span></div>
+        <div><kbd>长按 OK</kbd><b>结束本轮并返回</b><span>专注中长按 OK 会结束本轮并回到首页；空闲时只返回，不产生记录。</span></div>
+        <div><kbd>+ / -</kbd><b>空闲时换预设</b><span>按顺序循环切换「经典 25/5」「长时段 45/15」「短时段 15/5」；专注进行中不响应，避免误触。</span></div>
+      </div>
+      <p className="tt-hint">第一次用：在「已上线应用」里对番茄钟点「设到 A/B 双屏」（或在「场景配置」里 A 屏选「专注番茄」、B 屏选「今日专注统计」后保存并应用到设备）。下发后设备最迟 1 分钟内刷新；专注运行中 A 屏走黑白快刷每分钟跳一次数字，B 屏四色全刷按自己的周期（默认 30 分钟）更新，不会跟着 A 屏每分钟刷新。倒计时是分钟级节拍，不是秒表。</p>
+    </section>
+    <div className="pomo-grid">
+      <section className="pomo-card pomo-timer">
+        <div className="pomo-timer-head">
+          <span className="pomo-phase">{view ? view.phase_label : "番茄钟"}</span>
+          <span className="pomo-preset-name">{view?.preset_name || draft.name}</span>
+        </div>
+        <div className={`pomo-clock${running ? " running" : ""}${view?.over ? " over" : ""}`}>{clock}</div>
+        <div className="pomo-progress" aria-hidden><i style={{ width: `${pct}%` }} /></div>
+        <div className="pomo-timer-meta">
+          <span>第 {cycleIndex}/{cycleTotal} 轮</span>
+          <span>{view?.window || `${draft.focus_minutes} 分钟一组`}</span>
+        </div>
+        <div className={`pomo-hint-line${view?.over ? " over" : ""}`}>
+          {view?.over ? view.over_hint : view?.status === "paused" ? "已暂停 · 点「继续」接着走" : (view?.next_label || "点「开始专注」，屏幕上会出现大字倒计时")}
+        </div>
+        <div className="pomo-actions">
+          {idle ? <button className="button primary" disabled={!!busy || !canTalk} onClick={() => act("start")}><Play size={16}/>{busy === "start" ? "正在开始…" : "开始专注"}</button> : null}
+          {running ? <button className="button soft" disabled={!!busy} onClick={() => act("pause")}><Pause size={16}/>暂停</button> : null}
+          {view?.status === "paused" ? <button className="button primary" disabled={!!busy} onClick={() => act("resume")}><Play size={16}/>继续</button> : null}
+          {view?.over ? <button className="button primary" disabled={!!busy} onClick={() => act("skip")}><SkipForward size={16}/>{view.phase === "focus" ? "进入休息" : "回到专注"}</button> : null}
+          {!idle && !view?.over ? <button className="button soft" disabled={!!busy} onClick={() => act("skip")}><SkipForward size={16}/>跳过</button> : null}
+          {!idle ? <button className="button soft" disabled={!!busy} onClick={() => act("stop")}><Square size={16}/>停止</button> : null}
+        </div>
+      </section>
+      <div className="pomo-side">
+        <section className="pomo-card">
+          <div className="pomo-side-title">今日专注</div>
+          <div className="pomo-stats">
+            <div><b>{data?.stats?.focus_count ?? 0}</b><span>个番茄</span></div>
+            <div><b>{fmtFocusDuration(data?.stats?.focus_seconds ?? 0)}</b><span>累计专注</span></div>
+          </div>
+        </section>
+        <section className={`pomo-card pomo-screen-card${onScreen ? " ok" : ""}`}>
+          <div className="pomo-side-title">{onScreen ? <><ShieldCheck size={15}/>双屏已是番茄钟</> : <><RefreshCw size={15}/>屏幕还没切到番茄钟</>}</div>
+          <p>{onScreen
+            ? "A 屏（黑白快刷）显示大字倒计时，B 屏（四色）显示今日专注统计与进度条。"
+            : `当前场景的 A 屏是「${aMode}」，B 屏是「${bMode}」——启动计时后屏幕上也不会有倒计时。`}</p>
+          {!onScreen ? <button className="button soft" disabled={!hasDevice || switching} onClick={switchScreen}><RefreshCw size={15}/>{switching ? "正在切换…" : "把 A/B 双屏切到番茄钟并下发"}</button> : null}
+        </section>
+      </div>
+    </div>
+    {deviceMac ? <section className="pomo-card pomo-preview-card">
+      <div className="pomo-side-title">屏幕上此刻的样子 <small>与设备同一套出图</small></div>
+      <div className="pomo-preview-imgs">
+        <figure><img alt="A 屏番茄钟预览" src={previewUrl("a")} /><figcaption>A 屏 · {panelColorName(screen.aColors)} · 大字倒计时</figcaption></figure>
+        <figure><img alt="B 屏今日专注统计预览" src={previewUrl("b")} /><figcaption>B 屏 · {panelColorName(screen.bColors)} · 今日专注统计</figcaption></figure>
+      </div>
+      <p className="tt-hint">墨水屏不是秒级刷新：A 屏走黑白局刷快刷波形，倒计时数字每分钟跳一次；B 屏是四色全刷，随每分钟刷新更新进度条。真正按秒跳动要改固件做短周期轮询，彩屏每分钟全刷既耗电又留残影，不划算。</p>
+    </section> : null}
+    <section className="pomo-card pomo-setup">
+      <div className="pomo-side-title">计时参数 <small>点「开始专注」时随请求下发，不改动已保存的场景配置</small></div>
+      <div className="pomo-chips">
+        {POMODORO_PRESETS.map((p) => <button key={p.key} type="button" className={`pomo-chip${draft.key === p.key ? " on" : ""}`} onClick={() => pickPreset(p.key)}>{p.label}</button>)}
+      </div>
+      <div className="field-row">
+        <label>专注分钟<input type="number" min={1} max={180} value={draft.focus_minutes} onChange={(e) => setNum("focus_minutes", e.target.value)}/></label>
+        <label>短休分钟<input type="number" min={1} max={60} value={draft.short_break_minutes} onChange={(e) => setNum("short_break_minutes", e.target.value)}/></label>
+      </div>
+      <div className="field-row">
+        <label>长休分钟<input type="number" min={1} max={120} value={draft.long_break_minutes} onChange={(e) => setNum("long_break_minutes", e.target.value)}/></label>
+        <label>几轮后长休<input type="number" min={1} max={12} value={draft.long_break_after} onChange={(e) => setNum("long_break_after", e.target.value)}/></label>
+      </div>
+    </section>
   </div>;
 }
 
 function ScreenForm({ kind, sceneKey, value, onChange, archive, onFixArchive, aMode }: { kind: "a"|"b"; sceneKey: SceneKey; value: ScreenConfig; onChange: (p: Partial<ScreenConfig>) => void; archive: UserArchive; onFixArchive?: (s: ArchiveSection) => void; aMode?: string }) {
-  const [pubApps, setPubApps] = useState<{ app_id: string; name: string; description: string; scene: string; preview_url: string }[]>([]);
+  const [pubApps, setPubApps] = useState<PublishedApp[]>([]);
   const [pubErr, setPubErr] = useState("");
   useEffect(() => {
-    if (value.mode !== "published-app") return;
-    api<{ apps: { app_id: string; name: string; description: string; scene: string; preview_url: string }[] }>("/api/published-apps")
+    api<{ apps: PublishedApp[] }>("/api/published-apps")
       .then((r) => setPubApps(r.apps || []))
       .catch((e) => setPubErr((e as Error).message));
-  }, [value.mode]);
+  }, []);
   const allModes = (SCENE_MODES[sceneKey] || SCENE_MODES.custom)[kind] || [];
   // 传统文化：B 屏只能选与 A 屏同一命理体系的版式（八字流运 / 紫微流运），不给出会串体系的选项
   const baseModes = sceneKey === "fate" && kind === "b"
     ? allModes.filter((m) => fateBCompatible(aMode || "fate-bazi", m.key))
     : allModes;
-  const modes = value.mode === "published-app" && !baseModes.some((m) => m.key === "published-app")
-    ? [...baseModes, { key: "published-app", label: "已上线应用" }]
-    : baseModes;
+  // 平台内置接入（来自「已上线应用」目录的 builtin 条目，如番茄钟）自动进入模式
+  // 下拉，任意场景都能选；若该场景固有列表已有同名模式则不重复添加。
+  const builtinApps = pubApps.filter((a) => a.builtin && a.mode && a.mode !== "published-app");
+  const builtinModes = builtinApps
+    .filter((a) => !baseModes.some((m) => m.key === a.mode))
+    .map((a) => ({ key: a.mode as string, label: a.titles?.[kind] || a.name }));
+  const mergedModes = [...baseModes, ...builtinModes];
+  const modes = value.mode === "published-app" && !mergedModes.some((m) => m.key === "published-app")
+    ? [...mergedModes, { key: "published-app", label: "已上线应用" }]
+    : mergedModes;
   const activeMode = modes.some((m) => m.key === value.mode) ? value.mode : (modes[0]?.key || value.mode);
+  // 「已上线应用」模式下的 ISV 选择只列开发者应用；内置接入已作为模式本身可选。
+  const developerApps = pubApps.filter((a) => !a.builtin);
   const familySource = (mode: string) => kind === "b"
     ? mode === "album" ? "后台相册（内容管理）" : "后台家庭日程（内容管理）"
     : ({ family: "家庭内容管理（天气、快递缴费、待办、日程、采购、纪念日）", "family-weather": "和风天气 API（设备城市）", "family-express-bills": "家庭内容管理（快递与缴费）", "family-todos": "家庭内容管理（待办与便签）", "family-shopping": "家庭内容管理（采购清单）", "family-anniversary": "家庭内容管理（纪念日）", notes: "后台便签", album: "后台相册（内容管理）" } as Record<string, string>)[mode] || "家庭内容管理";
@@ -1511,17 +1882,42 @@ function ScreenForm({ kind, sceneKey, value, onChange, archive, onFixArchive, aM
   return <div className={`screen-form ${kind}`}>
     <div className="screen-form-head"><div><span>{kind.toUpperCase()} 屏</span><h3>{kind === "a" ? "FPC1 · 色彩可选" : "FPC2 · 色彩可选"}</h3></div><span className="screen-status"><i/>已启用</span></div>
     <label>屏幕内容名称<input value={value.title} onChange={(e) => onChange({ title: e.target.value })}/></label>
-    <label>{kind.toUpperCase()} 屏模式<select value={activeMode} onChange={(e) => { const src = autoSource(e.target.value); onChange({ mode: e.target.value, ...(src ? { source: src } : {}) }); }}>{modes.map((m) => <option key={m.key} value={m.key}>{m.label}</option>)}</select></label>
+    <label>{kind.toUpperCase()} 屏模式<select value={activeMode} onChange={(e) => {
+      const next = e.target.value;
+      if (next === "clock") {
+        // 系统默认时钟：刷新节拍由后端按 1 分钟强制下发，这里同步标题/来源/模块文案。
+        onChange({
+          mode: "clock", appId: undefined, title: "时钟", source: "设备时钟",
+          refresh: "每 1 分钟", modules: ["时间", "日期星期", "供电/电量"],
+        });
+        return;
+      }
+      const builtin = builtinApps.find((a) => a.mode === next);
+      if (builtin) {
+        // 选平台内置接入（如番茄钟）：直接写内置模式 + 对应屏的标题/模块/刷新节拍。
+        onChange({
+          mode: next,
+          appId: undefined,
+          title: builtin.titles?.[kind] || builtin.name,
+          source: `${builtin.name}（平台内置）`,
+          refresh: builtin.refresh || "每次唤醒",
+          modules: builtin.modules?.[kind] || [],
+        });
+        return;
+      }
+      const src = autoSource(next);
+      onChange({ mode: next, ...(src ? { source: src } : {}) });
+    }}>{modes.map((m) => <option key={m.key} value={m.key}>{m.label}</option>)}</select></label>
     <ArchiveNeedBanner compact section={archiveSectionFor(sceneKey, [activeMode])} archive={archive} onFix={onFixArchive} />
     {value.mode === "published-app" ? (
       <div className="pub-app-pick">
         <label>ISV 应用
-          {pubApps.length === 0 ? (
+          {developerApps.length === 0 ? (
             <span className="pub-app-empty">暂无已上线应用，请先在「已上线应用」确认开发者提交的应用已审核通过并启用。</span>
           ) : (
-            <select value={value.appId || ""} onChange={(e) => { const a = pubApps.find((x) => x.app_id === e.target.value); if (a) onChange({ mode: "published-app", appId: a.app_id, title: a.name, source: a.preview_url, refresh: "每次唤醒" }); }}>
+            <select value={value.appId || ""} onChange={(e) => { const a = developerApps.find((x) => x.app_id === e.target.value); if (a) onChange({ mode: "published-app", appId: a.app_id, title: a.name, source: a.preview_url, refresh: "每次唤醒" }); }}>
               <option value="">请选择要展示的 ISV 应用…</option>
-              {pubApps.map((a) => <option key={a.app_id} value={a.app_id}>{a.name}（ISV提供）</option>)}
+              {developerApps.map((a) => <option key={a.app_id} value={a.app_id}>{a.name}（ISV提供）</option>)}
             </select>
           )}
         </label>
@@ -1536,6 +1932,7 @@ function ScreenForm({ kind, sceneKey, value, onChange, archive, onFixArchive, aM
     {value.mode === "pomodoro" ? <PomodoroConfig value={value.preset} onChange={(preset) => onChange({ preset })}/> : null}
     {value.mode === "album-tf" ? <p className="tt-hint">TF 卡相册：把 JPG 放进卡的 <b>/xiaowu/images</b> 目录，设备每次刷新轮换下一张。图片不经过服务器，断网也能播；卡没插或目录为空时自动回落到后台相册。</p> : null}
     {value.mode === "welcome" ? <p className="tt-hint">欢迎页由服务端出图（品牌 + 唤醒引导 + 底部电量），不依赖任何内容数据；后台改标题不会影响版式。</p> : null}
+    {value.mode === "clock" ? <p className="tt-hint">时钟模式由服务端按当前时间出图：大号 HH:MM + 底部分隔线与「日期 星期 · USB 供电/电量」，不依赖内容数据。A 屏每分钟整点自动拉图，分钟变化走黑白差分快刷（不是秒表），跨小时后的首帧自动全刷清残影。</p> : null}
     {value.mode === "xiaowu-today" ? <p className="tt-hint">小悟今日取「家庭日程（今天）+ 未完成作业 + 便签」，按 日程 → 作业 → 便签 排前 4 条；日期、电量、尾号由服务端按设备实时状态出图。</p> : null}
     {sceneKey === "family" && <p className="tt-hint">家庭提醒由所选模式决定读取的内容，来源标签自动对应「内容管理」中的相应数据，不能手动选成其他来源；家庭日程在「内容管理 → 家庭日程」维护。{value.mode === "family-weather" ? "城市在 dual「个人中心 → 家庭与设备位置」设置；此处会请求实时天气，设备刷新时也使用同一城市。" : ""}</p>}
     <div className="field-row"><label>数据来源{sceneKey === "family" ? <input value={familySource(value.mode || modes[0].key)} readOnly /> : <select value={value.source} onChange={(e) => onChange({ source: e.target.value })}>{[value.source, ...sourceOptions.filter((source) => source !== value.source)].map((source) => <option key={source} value={source}>{source}</option>)}</select>}</label><label>刷新频率<select value={value.refresh} onChange={(e) => onChange({ refresh: e.target.value })}>{[value.refresh, ...refreshOptions.filter((refresh) => refresh !== value.refresh)].map((refresh) => <option key={refresh} value={refresh}>{refresh}</option>)}</select></label></div>
@@ -1547,7 +1944,27 @@ function ScreenForm({ kind, sceneKey, value, onChange, archive, onFixArchive, aM
 function ScreenPreview({ kind, sceneKey, scene, config, content, screen, deviceMac, weatherPreview, weatherLoading, weatherError }: { kind: "a"|"b"; sceneKey: SceneKey; scene: string; config: ScreenConfig; content: ContentState; screen: ScreenSpec; deviceMac?: string; weatherPreview?: DualWeatherPreview | null; weatherLoading?: boolean; weatherError?: string }) {
   const dims = screen.size === "5.83" ? "648 × 480" : "400 × 300";
   let body: React.ReactNode;
-  if (sceneKey === "study" && kind === "a") {
+  if (config.mode === "pomodoro") {
+    // 番茄钟配置预览：按当前表单里的预设画「空闲待开始」画面（不读设备旧会话），
+    // 改时长/轮次立刻反映到预览：A 屏显示设定的专注时长（如 45:00），B 屏轮次与休息提示同步。
+    const persona = kind === "a" ? "DUAL_A" : "DUAL_B";
+    const colors = kind === "b" ? screen.bColors : screen.aColors;
+    const p = config.preset || {};
+    const pomoParams = [
+      `persona=${persona}`, "w=400", "h=300", `colors=${colors}`, `forceColors=${colors}`,
+      `sceneKey=${encodeURIComponent(sceneKey)}`, "aMode=pomodoro", "bMode=pomodoro",
+      "pomoPreview=1",
+      `pomoKey=${encodeURIComponent(p.key || "focus")}`,
+      `pomoName=${encodeURIComponent(p.name || "专注")}`,
+      `pomoFocus=${typeof p.focus_minutes === "number" ? p.focus_minutes : 25}`,
+      `pomoShort=${typeof p.short_break_minutes === "number" ? p.short_break_minutes : 5}`,
+      `pomoLong=${typeof p.long_break_minutes === "number" ? p.long_break_minutes : 20}`,
+      `pomoAfter=${typeof p.long_break_after === "number" ? p.long_break_after : 4}`,
+      deviceMac ? `mac=${encodeURIComponent(deviceMac)}` : "",
+    ].filter(Boolean).join("&");
+    body = <div className="kline-full"><img className="kline-full-img" alt="专注番茄"
+      src={`${BASE_PATH}/api/preview?${pomoParams}`} /></div>;
+  } else if (sceneKey === "study" && kind === "a") {
     body = aModePreview(config.mode || "notes", content);
   } else if (sceneKey === "study" && kind === "b") {
     // 与后端 render_dual_screen 一致：今日无课且相册有照片 → 相册兜底
@@ -1564,11 +1981,11 @@ function ScreenPreview({ kind, sceneKey, scene, config, content, screen, deviceM
       ? <NotesPreview notes={content.notes} />
       : <FinanceModePreview kind={kind} mode={mode} />;
   } else if (sceneKey === "system") {
-    // 系统场景（出厂默认）：A 欢迎页/便签/相册，B 天气/相册，全部走后端真实出图，
+    // 系统场景（出厂默认）：A 时钟/欢迎页/便签/相册，B 天气/相册，全部走后端真实出图，
     // 前端不复刻版式——设备取图与后台看到的是同一份 render.py 输出。
     const persona = kind === "a" ? "DUAL_A" : "DUAL_B";
     const colors = kind === "b" ? screen.bColors : screen.aColors;
-    const mode = config.mode || (kind === "a" ? "xiaowu-today" : "weather");
+    const mode = config.mode || (kind === "a" ? "clock" : "weather");
     const liveParams = [
       `persona=${persona}`,
       "w=400",
@@ -1618,12 +2035,6 @@ function ScreenPreview({ kind, sceneKey, scene, config, content, screen, deviceM
       `v=${colors}-${encodeURIComponent(mode)}`,
     ].filter(Boolean).join("&");
     body = <div className="kline-full"><img className="kline-full-img" alt={kind === "a" ? "A 屏命理排盘" : "B 屏命理流运"} src={`${BASE_PATH}/api/preview?${liveParams}`} /></div>;
-  } else if (config.mode === "pomodoro") {
-    // 番茄钟按设备真实会话出图，前端不复刻版式——这样预览和屏上永远一致。
-    const persona = kind === "a" ? "DUAL_A" : "DUAL_B";
-    const colors = kind === "b" ? screen.bColors : screen.aColors;
-    body = <div className="kline-full"><img className="kline-full-img" alt="专注番茄"
-      src={`${BASE_PATH}/api/preview?persona=${persona}&w=400&h=300&colors=${colors}&sceneKey=${encodeURIComponent(sceneKey)}&aMode=pomodoro&bMode=pomodoro&mac=${encodeURIComponent(deviceMac || "")}&v=pomodoro`} /></div>;
   } else if (sceneKey === "office") {
     body = <SceneModePreview title={config.title} modules={config.modules} note="办公场景" />;
   } else {
@@ -1765,65 +2176,6 @@ function BarsPreview({ photo }: { photo?: boolean }) { return photo ? <div class
 
 function ScreenSummary({ kind, config }: { kind: "a"|"b"; config: ScreenConfig }) { return <div className={`screen-summary ${kind}`}><div className="summary-head"><span>{kind.toUpperCase()} 屏</span><div><b>{config.title}</b><small>{kind === "a" ? "FPC1 · 色彩可选" : "FPC2 · 色彩可选"}</small></div><i>已启用</i></div><div className="summary-body">{config.modules.slice(0,4).map(m=><span key={m}><Check size={13}/>{m}</span>)}</div><div className="summary-foot"><span><RefreshCw size={13}/>{config.refresh}</span><span><Cloud size={13}/>{config.source}</span></div></div>; }
 
-type WereadStatus = { bound: boolean; nickname?: string; masked?: string; keyUrl?: string; valid?: boolean; reason?: string };
-function WereadBindCard({ mac, notify }: { mac: string; notify: (m: string) => void }) {
-  const [st, setSt] = useState<WereadStatus | null>(null);
-  const [key, setKey] = useState("");
-  const [busy, setBusy] = useState(false);
-  const load = useCallback(async (m: string, check = 0) => {
-    if (!m) return;
-    try { setSt(await api<WereadStatus>(`/api/device/${encodeURIComponent(m)}/weread/status?check=${check}`)); }
-    catch (e) { notify((e as Error).message); }
-  }, [notify]);
-  useEffect(() => { setKey(""); void load(mac); }, [mac, load]);
-  async function bind() {
-    if (!key.trim().startsWith("wrk-")) { notify("Key 应以 wrk- 开头，请回微信读书页面复制"); return; }
-    setBusy(true);
-    try {
-      const r = await api<{ ok: boolean; nickname?: string; reason?: string }>(`/api/device/${encodeURIComponent(mac)}/weread/bind`, {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ apiKey: key.trim() }),
-      });
-      if (r.ok) { setKey(""); notify(`微信读书已绑定：${r.nickname || "账号"}`); }
-      else notify(r.reason || "绑定失败");
-      await load(mac);
-    } catch (e) { notify((e as Error).message); } finally { setBusy(false); }
-  }
-  async function unbind() {
-    if (!st?.bound) return;
-    if (!confirm(`确认解除 ${st.nickname || "微信读书账号"} 与本设备的绑定？`)) return;
-    try { await api(`/api/device/${encodeURIComponent(mac)}/weread/bind`, { method: "DELETE" }); notify("已解绑"); await load(mac); }
-    catch (e) { notify((e as Error).message); }
-  }
-  return (
-    <div className="member-card weread-bind-card">
-      <h3><BookOpen size={16} /> 微信读书账号绑定</h3>
-      <p>绑定后，设备 A 屏可选「微信读书」卡片，显示这个账号的书架进度、本周时长与热门划线。绑定步骤：点击「去领取」→ 用你的微信登录微信读书 → 复制 wrk- 开头的 API Key → 粘贴到下面。</p>
-      {st?.bound ? (
-        <div className="weread-state">
-          <span className="status-pill on"><i />已绑定{st.nickname ? `：${st.nickname}` : ""}</span>
-          <small>{st.masked}</small>
-          <div className="row-actions">
-            <button onClick={() => void load(mac, 1)}>验证有效期</button>
-            <button className="danger" onClick={() => void unbind()}>解绑</button>
-          </div>
-          {st.valid === false ? <p className="tt-hint warn">{st.reason}（Key 过期后设备卡片会显示旧数据，重新领取并绑定即可恢复）</p> : null}
-          {st.valid === true ? <p className="tt-hint">Key 有效。阅读数据每小时自动刷新到屏幕。</p> : null}
-        </div>
-      ) : (
-        <div className="inline-form col">
-          <div className="row">
-            <a className="button soft" href={st?.keyUrl || "https://weread.qq.com/r/weread-skills"} target="_blank" rel="noreferrer">去领取 API Key ↗</a>
-            <small>需微信登录，数据仅你可见</small>
-          </div>
-          <input className="cs-input" placeholder="粘贴 wrk- 开头的 API Key" value={key} onChange={(e) => setKey(e.target.value)} autoComplete="off" />
-          <button className="button primary" disabled={busy || !key.trim()} onClick={() => void bind()}>{busy ? <LoaderCircle className="spin" size={16} /> : <Check size={16} />}验证并绑定</button>
-        </div>
-      )}
-      <p className="tt-hint">说明：此绑定只同步阅读数据（书架/进度/划线），不含书籍正文；Key 属于你的账号凭证，请勿分享给他人。</p>
-    </div>
-  );
-}
-
 function DeviceManager({ devices, user, refresh, openAuth, openPair, notify, choose }: { devices: Device[]; user: User|null; refresh:()=>Promise<void>; openAuth:()=>void; openPair:()=>void; notify:(m:string)=>void; choose:(m:string)=>void }) {
   async function unbind(device: Device) { if (!confirm(`确认解绑 ${device.nickname || device.mac}？`)) return; try { await api(`/api/user/devices/${encodeURIComponent(device.mac)}`, { method: "DELETE" }); await refresh(); notify("设备已解绑"); } catch (e) { notify((e as Error).message); } }
   if (!user) return <EmptyState icon={<ShieldCheck/>} title="登录后管理你的设备" text="这里复用 小悟AI 的账号、设备绑定和所有权体系。" action="登录账号" onAction={openAuth}/>;
@@ -1834,7 +2186,13 @@ function DeviceManager({ devices, user, refresh, openAuth, openPair, notify, cho
   return <><div className="page-intro row"><div><span className="kicker">DEVICE FLEET</span><h2>设备与绑定</h2><p>{adminView ? "平台管理员视角：展示全平台设备，可直接配置任意设备的内容。" : "绑定关系与原 小悟AI 后台共享，不会创建重复设备。"}</p></div><button className="button primary" onClick={openPair}><Plus size={16}/>绑定设备</button></div>
     {devices.length === 0 ? <EmptyState icon={<Cpu/>} title="还没有绑定设备" text="输入设备屏幕上的配对码，或使用设备 MAC 地址绑定。" action="绑定第一台设备" onAction={openPair}/> : <div className="device-table"><div className="table-head"><span>设备</span><span>连接状态</span><span>{adminView ? "归属账号" : "角色"}</span><span>最后活动</span><span/></div>{devices.map(d=><div className={"device-row" + (d.mac === selectedMac ? " active" : "")} key={d.mac} onClick={()=>setSelectedMac(d.mac)}><div className="device-name"><i><Cpu size={19}/></i><span><b>{d.nickname || "双屏墨水屏"}</b><small>{d.mac}</small></span></div><span className={`status-pill ${d.is_online?"on":""}`}><i/>{d.is_online?"在线":"离线"}</span><span>{adminView ? (d.owner || "未绑定") : (d.role === "owner" ? "所有者" : "共享成员")}</span><span>{d.last_seen || "暂无记录"}</span><div className="row-actions" onClick={(e)=>e.stopPropagation()}><button onClick={()=>choose(d.mac)}>配置</button>{adminView ? null : <button className="danger" aria-label="解绑" onClick={()=>void unbind(d)}><Trash2 size={15}/></button>}</div></div>)}    </div>}
     {selectedMac ? <DeviceTfCard mac={selectedMac} /> : null}
-    {!adminView && selectedMac ? <WereadBindCard mac={selectedMac} notify={notify}/> : null}
+    {!adminView && selectedMac ? (() => {
+      const dev = devices.find((d) => d.mac === selectedMac);
+      return dev ? <section className="shared-members-section">
+        <div className="page-intro row"><div><span className="kicker">COLLABORATION</span><h2>{dev.nickname || "双屏设备"} · 共享成员</h2><p>成员体系复用 小悟AI。所有者可以邀请、审批和移除成员。</p></div></div>
+        <SharedMembersBlock device={dev} user={user} notify={notify} />
+      </section> : null;
+    })() : null}
   </>;
 }
 
@@ -1908,19 +2266,20 @@ function DeviceTfCard({ mac }: { mac: string }) {
   );
 }
 
-function MembersPanel({ device, user, notify }: { device?: Device; user: User|null; notify:(m:string)=>void }) {
+function SharedMembersBlock({ device, user, notify }: { device?: Device; user: User|null; notify:(m:string)=>void }) {
   const [members, setMembers] = useState<Array<{user_id:number;username:string;role?:string}>>([]); const [name,setName]=useState(""); const [busy,setBusy]=useState(false);
-  useEffect(()=>{ if (!device||!user) return; api<{members?:typeof members}>(`/api/user/devices/${encodeURIComponent(device.mac)}/members`).then(r=>setMembers(r.members||[])).catch(()=>setMembers([])); },[device,user]);
-  async function share(){ if(!device||!name.trim())return;setBusy(true);try{await api(`/api/user/devices/${encodeURIComponent(device.mac)}/share`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:name.trim()})});setName("");notify("共享邀请已发送");}catch(e){notify((e as Error).message)}finally{setBusy(false)}}
-  if(!user)return <EmptyState icon={<Users/>} title="登录后查看共享成员" text="家庭、学习场景可以与其他 小悟AI 账号协作。" action="请先登录" onAction={()=>notify("请从右上角登录")}/>;
-  if(!device)return <EmptyState icon={<Cpu/>} title="请先绑定设备" text="绑定设备后即可邀请家庭成员或同事共同维护。" action="前往设备管理" onAction={()=>notify("请在设备管理中绑定设备")}/>;
-  return <>
-    <div className="page-intro"><span className="kicker">COLLABORATION</span><h2>{device.nickname||"双屏设备"} · 共享成员</h2><p>成员体系复用 小悟AI。所有者可以邀请、审批和移除成员。</p></div>
-    <div className="member-layout">
-      <div className="member-card"><h3>邀请成员</h3><p>输入对方的 小悟AI 用户名。</p><div className="inline-form"><input placeholder="用户名" value={name} onChange={e=>setName(e.target.value)}/><button className="button primary" disabled={busy} onClick={()=>void share()}>{busy?<LoaderCircle className="spin" size={16}/>:<Plus size={16}/>}发送邀请</button></div></div>
-      <div className="member-card"><h3>当前成员 <span>{members.length}</span></h3>{members.length?members.map(m=><div className="member" key={m.user_id}><CircleUserRound/><span><b>{m.username}</b><small>{m.role==="owner"?"所有者":"共享成员"}</small></span></div>):<p className="muted">暂未读取到共享成员。</p>}</div>
-    </div>
-  </>;
+  const load = useCallback(async () => {
+    if (!device || !user) { setMembers([]); return; }
+    try { const r = await api<{members?:typeof members}>(`/api/user/devices/${encodeURIComponent(device.mac)}/members`); setMembers(r.members||[]); }
+    catch { setMembers([]); }
+  }, [device, user]);
+  useEffect(()=>{ void load(); },[load]);
+  async function share(){ if(!device||!name.trim())return;setBusy(true);try{await api(`/api/user/devices/${encodeURIComponent(device.mac)}/share`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:name.trim()})});setName("");notify("共享邀请已发送");await load();}catch(e){notify((e as Error).message)}finally{setBusy(false)}}
+  if(!user||!device)return null;
+  return <div className="member-layout">
+    <div className="member-card"><h3>邀请成员</h3><p>输入对方的 小悟AI 用户名。</p><div className="inline-form"><input placeholder="用户名" value={name} onChange={e=>setName(e.target.value)}/><button className="button primary" disabled={busy} onClick={()=>void share()}>{busy?<LoaderCircle className="spin" size={16}/>:<Plus size={16}/>}发送邀请</button></div></div>
+    <div className="member-card"><h3>当前成员 <span>{members.length}</span></h3>{members.length?members.map(m=><div className="member" key={m.user_id}><CircleUserRound/><span><b>{m.username}</b><small>{m.role==="owner"?"所有者":"共享成员"}</small></span></div>):<p className="muted">暂未读取到共享成员。</p>}</div>
+  </div>;
 }
 
 type TeacherAuth = { id:number;auth_code:string;auth_name:string;permission:string;expire_time:string|null;is_frozen:boolean;created_at?:string;expired?:boolean };
@@ -2065,6 +2424,8 @@ function normalizeClientArchive(raw: unknown): UserArchive {
 // 场景 / 模式 → 需要哪份档案：传统文化→基本，家庭→家庭，养生→健康
 function archiveSectionFor(sceneKey: string, modes: Array<string | undefined> = []): ArchiveSection | null {
   const list = modes.filter(Boolean) as string[];
+  // 番茄钟是跨场景内置接入，不依赖任何档案；整台双屏都只跑番茄钟时放行。
+  if (list.length > 0 && list.every((m) => m === "pomodoro")) return null;
   if (sceneKey === "fate" || list.some((m) => m === "fate-bazi" || m === "fate-ziwei" || m === "fate-sign" || m === "ziwei")) return "basic";
   if (sceneKey === "family" || list.some((m) => m.startsWith("family"))) return "family";
   if (sceneKey === "health" || list.some((m) => m === "health" || m.startsWith("health-"))) return "health";
@@ -2636,98 +2997,6 @@ function ServiceConfigPanel({ user, notify }: { user: User | null; notify: (m: s
 
 function EmptyState({ icon,title,text,action,onAction }: {icon:React.ReactNode;title:string;text:string;action:string;onAction:()=>void}) { return <div className="empty"><div>{icon}</div><h2>{title}</h2><p>{text}</p><button className="button primary" onClick={onAction}>{action}</button></div>; }
 
-// ——— 连接器：平台级「无需绑定已开通」+ 用户级「去授权 / 已绑定 / 解除绑定」———
-type ConnectorItem = { id:string; name:string; type:"platform"|"user"; category:string; description:string; auth_kind:string; scopes:string[]; guide:string[]; status:"included"|"bound"|"unbound"; status_label:string; external_account?:string; updated_at?:string; bind_url?:string };
-
-function ConnectorsPanel({ user, notify }: { user: User | null; notify: (m: string) => void }) {
-  const [items, setItems] = useState<ConnectorItem[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [busy, setBusy] = useState("");
-  const [guideFor, setGuideFor] = useState<ConnectorItem | null>(null);
-  const [authorizeUrl, setAuthorizeUrl] = useState("");
-
-  const load = useCallback(async () => {
-    if (!user) return;
-    setLoading(true);
-    try { setItems(await api<ConnectorItem[]>("/api/v1/mobile/connectors")); }
-    catch (e) { notify((e as Error).message); }
-    finally { setLoading(false); }
-  }, [user, notify]);
-
-  useEffect(() => { if (user) void load(); else { setItems([]); setGuideFor(null); } }, [user, load]);
-
-  async function authorize(item: ConnectorItem) {
-    setBusy(item.id);
-    try {
-      const r = await api<{ authorize_url: string }>(`/api/v1/mobile/connectors/${item.id}/authorize`, { method: "POST" });
-      setAuthorizeUrl(r.authorize_url);
-      setGuideFor(item);
-      window.open(r.authorize_url, "_blank", "noopener");
-    } catch (e) { notify((e as Error).message); } finally { setBusy(""); }
-  }
-
-  async function unbind(item: ConnectorItem) {
-    if (!confirm(`解除「${item.name}」绑定后，平台会立即删除已保存的凭据，确定继续？`)) return;
-    setBusy(item.id);
-    try {
-      await api(`/api/v1/mobile/connectors/${item.id}/unbind`, { method: "POST" });
-      await load();
-      notify(`已解除「${item.name}」绑定`);
-    } catch (e) { notify((e as Error).message); } finally { setBusy(""); }
-  }
-
-  function copy() {
-    void navigator.clipboard.writeText(authorizeUrl)
-      .then(() => notify("授权链接已复制"))
-      .catch(() => notify("复制失败，请手动选择链接复制"));
-  }
-
-  if (!user) return <EmptyState icon={<Link2 />} title="登录后管理连接器" text="连接器用于把第三方账号（或平台统一采购的数据源）授权给双屏使用。平台级连接器无需绑定；用户级连接器授权一次即可，凭据加密保存在平台服务端。" action="请先登录" onAction={() => notify("请从右上角登录")} />;
-
-  return <>
-    <div className="page-intro"><span className="kicker">CONNECTORS</span><h2>连接器</h2><p>第三方账号一键绑定。平台级能力开箱即用；用户级连接器需授权一次，凭据经加密保存在服务端，可随时解除。</p></div>
-    {loading ? <div className="loading"><LoaderCircle className="spin" />正在读取连接器…</div> : null}
-    <div className="connector-grid">
-      {items.map((item) => (
-        <div className="connector-card" key={item.id}>
-          <div className="connector-head">
-            <h3>{item.name}</h3>
-            <span className={`connector-type ${item.type === "platform" ? "platform" : ""}`}>{item.type === "platform" ? "平台级" : "用户级 · OAuth"}</span>
-          </div>
-          <p className="connector-desc">{item.description}</p>
-          <div className={`connector-status ${item.status}`}>
-            <i />{item.status === "included" ? "无需绑定，已开通" : item.status === "bound" ? `已绑定${item.external_account ? ` · ${item.external_account}` : ""}` : "未绑定 · 去授权后可用"}
-          </div>
-          <div className="connector-actions">
-            {item.status === "unbound" ? <button className="button primary" disabled={busy === item.id} onClick={() => void authorize(item)}>{busy === item.id ? <LoaderCircle className="spin" size={16} /> : <Link2 size={16} />}去授权</button> : null}
-            {item.status === "bound" ? <><button className="button ghost" onClick={() => void load()}><RefreshCw size={16} />刷新状态</button><button className="button danger" disabled={busy === item.id} onClick={() => void unbind(item)}>解除绑定</button></> : null}
-            {item.status === "included" ? <span className="tt-hint">由平台统一采购与维护，所有用户共享，无需任何操作。</span> : null}
-          </div>
-          {item.status === "unbound" && item.guide.length ? (
-            <div className="connector-guide"><b>授权指引</b><ol>{item.guide.map((s) => <li key={s}>{s}</li>)}</ol></div>
-          ) : null}
-        </div>
-      ))}
-      {!loading && items.length === 0 ? <div className="tt-empty">还没有可用的连接器，管理员可在 connectors/ 目录添加。</div> : null}
-    </div>
-
-    {guideFor ? <div className="modal-backdrop" onClick={() => setGuideFor(null)}><div className="modal" onClick={(e) => e.stopPropagation()}>
-      <button className="modal-close" onClick={() => setGuideFor(null)}><X size={16} /></button>
-      <h2>完成「{guideFor.name}」授权</h2>
-      <p>已为你打开授权页；若没有自动打开，点击下方链接或复制到浏览器。</p>
-      <div className="modal-body">
-        <div className="connector-guide"><ol><li>在新窗口确认授权范围（{guideFor.scopes.join("、") || "只读"}）。</li><li>授权完成后回到本页，点「刷新状态」。</li><li>状态变为「已绑定」即完成，凭据已加密写入保险库。</li></ol></div>
-        <div className="connector-link">{authorizeUrl}</div>
-        <div className="connector-actions">
-          <a className="button primary" href={authorizeUrl} target="_blank" rel="noopener noreferrer">打开授权页</a>
-          <button className="button ghost" onClick={copy}>复制链接</button>
-          <button className="button ghost" onClick={() => { setGuideFor(null); void load(); }}><RefreshCw size={16} />刷新状态</button>
-        </div>
-      </div>
-    </div></div> : null}
-  </>;
-}
-
 function AuthModal({ onClose, onSuccess }: { onClose:()=>void; onSuccess:(u:User)=>void }) {
   const [mode,setMode]=useState<"login"|"register"|"reset">("login");
   const [resetStep,setResetStep]=useState<"email"|"verify">("email");
@@ -3173,21 +3442,21 @@ function MessageBoardEditor({ deviceMac, hasDevice, unread, items, loading, noti
   </>;
 }
 
-type ContentTab = "course" | "messages" | "notes" | "homework" | "reading" | "album" | "bills" | "express" | "schedule" | "shopping" | "anniversaries" | "history" | "watchlist" | "reco" | "portfolio" | "gold" | "fate";
+type ContentTab = "course" | "messages" | "notes" | "pomodoro" | "homework" | "reading" | "album" | "bills" | "express" | "schedule" | "shopping" | "anniversaries" | "history" | "watchlist" | "reco" | "portfolio" | "gold" | "fate";
 
 // 内容 tabs 随场景联动：理财场景直接给自选股 / 推荐股 / 资金管理，不再混入作业、缴费等学习家庭模块
 const CONTENT_TABS_BY_SCENE: Record<SceneKey, ContentTab[]> = {
-  family: ["notes", "bills", "express", "schedule", "shopping", "anniversaries", "messages", "album", "history"],
-  study: ["course", "messages", "notes", "homework", "reading", "album", "history"],
+  family: ["notes", "pomodoro", "bills", "express", "schedule", "shopping", "anniversaries", "messages", "album", "history"],
+  study: ["course", "messages", "notes", "pomodoro", "homework", "reading", "album", "history"],
   finance: ["watchlist", "reco", "portfolio", "gold", "history"],
-  health: ["notes", "messages", "history"],
-  office: ["notes", "album", "messages", "history"],
-  custom: ["notes", "album", "messages", "history"],
+  health: ["notes", "pomodoro", "messages", "history"],
+  office: ["notes", "pomodoro", "album", "messages", "history"],
+  custom: ["notes", "pomodoro", "album", "messages", "history"],
   // 传统文化：只保留「命理档案」，其余内容模块在这个场景里没有意义
   fate: ["fate"],
 };
 
-function ContentStudio({ content, setContent, save, savedAt, notify, apply, hasDevice, deviceMac, screen, sceneKey, aMode, bMode, user, device, archive, onFixArchive }: { content: ContentState; setContent: React.Dispatch<React.SetStateAction<ContentState>>; save: () => void; savedAt: string; notify: (m: string) => void; apply: () => void; hasDevice: boolean; deviceMac: string; screen: ScreenSpec; sceneKey: SceneKey; aMode: string; bMode: string; user: User | null; device?: Device; archive: UserArchive; onFixArchive: (s: ArchiveSection) => void }) {
+function ContentStudio({ content, setContent, save, savedAt, notify, apply, hasDevice, deviceMac, screen, sceneKey, aMode, bMode, user, device, archive, onFixArchive, showPomodoroOnScreen }: { content: ContentState; setContent: React.Dispatch<React.SetStateAction<ContentState>>; save: () => void; savedAt: string; notify: (m: string) => void; apply: () => void; hasDevice: boolean; deviceMac: string; screen: ScreenSpec; sceneKey: SceneKey; aMode: string; bMode: string; user: User | null; device?: Device; archive: UserArchive; onFixArchive: (s: ArchiveSection) => void; showPomodoroOnScreen: () => Promise<void> }) {
   const { weatherPreview, weatherLoading, weatherError } = useDualWeatherPreview(sceneKey === "family" && aMode === "family-weather", deviceMac, content.weatherCity);
   const [tab, setTab] = useState<ContentTab>("notes");
   const messages = useMessages(deviceMac);
@@ -3207,6 +3476,7 @@ function ContentStudio({ content, setContent, save, savedAt, notify, apply, hasD
     course: { label: "课程表", icon: <CalendarDays size={16} /> },
     messages: { label: "留言", icon: <MessageSquare size={16} /> },
     notes: { label: "便签", icon: <StickyNote size={16} /> },
+    pomodoro: { label: "番茄钟", icon: <Timer size={16} /> },
     homework: { label: "今日作业", icon: <ListChecks size={16} /> },
     reading: { label: "阅读任务", icon: <BookOpen size={16} /> },
     album: { label: "相册", icon: <ImageIcon size={16} /> },
@@ -3243,6 +3513,18 @@ function ContentStudio({ content, setContent, save, savedAt, notify, apply, hasD
           aMode={aMode}
           bMode={bMode}
           basic={archive.basic}
+        />
+      : null}
+    {tab === "pomodoro"
+      ? <PomodoroStudio
+          deviceMac={deviceMac}
+          hasDevice={hasDevice}
+          aMode={aMode}
+          bMode={bMode}
+          screen={screen}
+          sceneKey={sceneKey}
+          notify={notify}
+          showOnScreen={showPomodoroOnScreen}
         />
       : null}
     {tab === "watchlist"
@@ -3548,7 +3830,7 @@ function CourseTableEditor({ value, onChange, notify }: { value: CourseTable; on
       <div className="modal-backdrop" onMouseDown={(e) => e.currentTarget === e.target && setEdit(null)}>
         <div className="modal">
           <button className="modal-close" onClick={() => setEdit(null)}><X size={18} /></button>
-          <img className="modal-brand xw-header-logo" src={`${BASE_PATH}/logo-header.png`} alt="小悟 AI"/>
+          <img className="modal-brand xw-header-logo" src={`${BASE_PATH}/xiaowuai-logo-horizontal.svg`} alt="小悟 AI"/>
           <h2>{`周${TT_DAYS[edit.day]} 第${edit.period + 1}节`}</h2>
           <p>填写课程信息，留空即删除该格。</p>
           <label>课程名称<input className="cs-input" type="text" maxLength={39} value={name} onChange={(e) => setName(e.target.value)} placeholder="如：高等数学" /></label>
@@ -4339,7 +4621,7 @@ function FamilyWeekScreen({ content }: { content: ContentState }) {
   </div>;
 }
 
-function Modal({title,subtitle,onClose,children}:{title:string;subtitle:string;onClose:()=>void;children:React.ReactNode}){return <div className="modal-backdrop" onMouseDown={e=>e.currentTarget===e.target&&onClose()}><div className="modal"><button className="modal-close" onClick={onClose}><X size={18}/></button><img className="modal-brand xw-header-logo" src={`${BASE_PATH}/logo-header.png`} alt="小悟 AI"/><h2>{title}</h2><p>{subtitle}</p><div className="modal-body">{children}</div></div></div>}
+function Modal({title,subtitle,onClose,children}:{title:string;subtitle:string;onClose:()=>void;children:React.ReactNode}){return <div className="modal-backdrop" onMouseDown={e=>e.currentTarget===e.target&&onClose()}><div className="modal"><button className="modal-close" onClick={onClose}><X size={18}/></button><img className="modal-brand xw-header-logo" src={`${BASE_PATH}/xiaowuai-logo-horizontal.svg`} alt="小悟 AI"/><h2>{title}</h2><p>{subtitle}</p><div className="modal-body">{children}</div></div></div>}
 
 // 传统文化 · 命理档案：只填出生信息，排盘由后端现算（lunar-python + iztro-py）。
 // 右侧两张图直接打后端 /api/fate/preview，和设备拉到的图是同一套渲染。
