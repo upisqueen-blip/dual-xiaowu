@@ -24,8 +24,15 @@
 #include "settings.h"
 #include "ssd1619_display.h"
 #if EPD_ENABLE_COLOR_SCREEN
+#include "jd79665_color_panel.h"
+#include "panel_probe.h"
+#include "ssd1683_color_panel.h"
 #include "ssd2683za_color_panel.h"
 #include "uc1679_display.h"
+#include "uc8179_color_panel.h"
+#endif
+#if EPD_A_PANEL_IC == EPD_IC_UC8179
+#include "uc8179_display.h"
 #endif
 #include "wifi_board.h"
 #include "lvgl_image.h"
@@ -57,7 +64,7 @@ constexpr const char* kTag = "Ssd2683zaS3Board";
 // preserving yellow vs red by whether the underlying B/W pixel is white.
 void PackInkSightFourColor(const uint8_t* bw_plane, const uint8_t* red_plane,
                            uint8_t* packed_frame) {
-    // packed_frame 由调用方按 FPC2 尺寸分配（Ssd2683zaColorPanel::kFrameBytes）。
+    // packed_frame 由调用方按 FPC2 尺寸分配（kColorFrameBytes）。
     constexpr size_t kPixels = FPC2_WIDTH * FPC2_HEIGHT;
     std::memset(packed_frame, 0xff, kPixels / 4);  // default to panel white=3
     for (size_t pixel = 0; pixel < kPixels; ++pixel) {
@@ -82,15 +89,30 @@ void PackInkSightFourColor(const uint8_t* bw_plane, const uint8_t* red_plane,
 
 class Ssd2683zaS3Board : public WifiBoard {
 private:
+    // 彩色座（FPC2）的帧尺寸常量：只跟面板尺寸有关，与控制器无关，
+    // 三种驱动（SSD2683ZA / JD79665 / UC1679）共用。
+    static constexpr int kColorWidth = FPC2_WIDTH;
+    static constexpr int kColorHeight = FPC2_HEIGHT;
+    static constexpr size_t kColorPlaneBytes = (FPC2_WIDTH / 8) * FPC2_HEIGHT;
+    static constexpr size_t kColorFrameBytes = FPC2_WIDTH * FPC2_HEIGHT / 4;
+
     i2c_master_bus_handle_t i2c_bus_ = nullptr;
     Ssd1619Display* display_ = nullptr;
 #if EPD_A_PANEL_COLORS >= 3
-    // A 座换装彩色屏后的上屏驱动（见 config.h EPD_A_PANEL_COLORS）：
-    //   3 色 → Uc1679Display（BW/RED 两平面）
-    //   4 色 → Ssd2683zaColorPanel（2bpp packed）
+    // A 座（CS9/BUSY12，原理图 FPC2）换装彩色屏后的上屏驱动：
+    //   5.83" 三色 + UC8179 → Uc8179ColorPanel（0x10 黑白 + 0x13 红）
+    //   4.2"  三色          → Uc1679Display（BW/RED 两平面）
+    //   4 色 + JD79665CA    → Jd79665ColorPanel（5.83"，RAM 800 宽行内重排）
+    //   4 色 + SSD2683ZA    → Ssd2683zaColorPanel（4.2" packed）
     // display_ 仍是 Display 接口与 LVGL 帧缓冲的持有者，双屏内容由这里的实例直接送显。
-#if EPD_A_PANEL_COLORS == 3
+#if EPD_A_PANEL_COLORS == 3 && EPD_A_PANEL_IC == EPD_IC_SSD1683
+    Ssd1683ColorPanel* color_panel_a_ = nullptr;
+#elif EPD_A_PANEL_COLORS == 3 && EPD_A_PANEL_IC == EPD_IC_UC8179
+    Uc8179ColorPanel* color_panel_a_ = nullptr;
+#elif EPD_A_PANEL_COLORS == 3
     Uc1679Display* color_panel_a_ = nullptr;
+#elif EPD_A_PANEL_IC == EPD_IC_JD79665
+    Jd79665ColorPanel* color_panel_a_ = nullptr;
 #else
     Ssd2683zaColorPanel* color_panel_a_ = nullptr;
 #endif
@@ -100,6 +122,10 @@ private:
     uint8_t* a_last_bw_ = nullptr;  // 上一帧副本，用于内容去重（全刷 20~30 s）
     uint8_t* a_last_red_ = nullptr;
     bool a_frame_valid_ = false;
+#elif EPD_A_PANEL_IC == EPD_IC_UC8179
+    // A 座 5.83" 黑白快刷（UC8159C/IL0371 兼容）：display_ 仍持有 LVGL 与 1bpp 帧缓冲，
+    // 但不再向该座发 SSD1619 命令（见 SetExternalColorPanel / ShowFrame）。
+    Uc8179Display* uc8179_a_ = nullptr;  // A-panel driver（历史文件名保留）
 #endif
     SdCardStorage storage_;
     // VBAT 分压采样（GPIO7 = ADC1_CH6，见 config.h）。双屏 A 屏右上角
@@ -116,7 +142,15 @@ private:
     // SPI/DC/RST，仅 CS/BUSY 独立（GPIO9/12）。
     // FPC1/CS2：SSD1619 对话信息屏 + 学习 dashboard（快刷）。
 #if FPC2_COLOR_COUNT == 3
+#  if EPD_B_PANEL_IC == EPD_IC_UC8179
+    // 5.83" 三色：UC8179（GD7965 同族），BW/RED 双平面，全刷约 23 s
+    using ColorPanelT = Uc8179ColorPanel;
+#  else
     using ColorPanelT = Uc1679Display;
+#  endif
+#elif EPD_B_PANEL_IC == EPD_IC_JD79665
+    // 5.83" 四色：JD79665CA（RAM 800x480，行内重排在驱动里完成）
+    using ColorPanelT = Jd79665ColorPanel;
 #else
     using ColorPanelT = Ssd2683zaColorPanel;
 #endif
@@ -125,6 +159,10 @@ private:
     uint8_t* color_red_ = nullptr;  // FPC2 1bpp 平面（1=红）
     uint8_t* color_frame_ = nullptr;  // 4-color 驱动用的 2bpp 帧（SSD2683ZA BWRY）
     TaskHandle_t color_refresh_task_ = nullptr;
+#if EPD_PANEL_SELFTEST
+    // 屏幕点亮验收：开机后各屏刷一次色带测试图，只做一次（重启可再验）。
+    std::atomic<bool> selftest_done_{false};
+#endif
     std::atomic<bool> inksight_device_unbound_{false};
     // 双屏后台模式：dual-config（课程表/便签）存在时，定时刷新改为拉取
     // DUAL_A（A 屏便签）/ DUAL_B（B 屏课程表），代替 InkSight persona。
@@ -323,20 +361,51 @@ private:
                          : PowerMode::kActive);
     }
 
+    // 「A 座是否正在刷新」——共用 RST，B 座驱动写之前要等 A 座把波形走完。
+    //
+    // 不能用 display_->IsPanelBusy() 一刀切：SSD1619 的 BUSY 是忙=高，
+    // 而 5.83" 的 UC8179 / JD79665 都是忙=低，同一个引脚读出来的结论相反。
+    // 故按 A 座实际控制器取各自驱动里的静态刷新标志。
+    bool OtherPanelBusy() {
+#if EPD_A_PANEL_COLORS == 3 && EPD_A_PANEL_IC == EPD_IC_SSD1683
+        return Ssd1683ColorPanel::IsRefreshing();
+#elif EPD_A_PANEL_COLORS == 3 && EPD_A_PANEL_IC == EPD_IC_UC8179
+        return Uc8179ColorPanel::IsRefreshing();
+#elif EPD_A_PANEL_IC == EPD_IC_JD79665
+        return Jd79665ColorPanel::IsRefreshing();
+#elif EPD_A_PANEL_IC == EPD_IC_UC8179
+        return Uc8179Display::IsRefreshing();
+#elif EPD_A_PANEL_COLORS == 3
+        return Uc1679Display::IsRefreshing();
+#else
+        return display_ != nullptr && display_->IsPanelBusy();
+#endif
+    }
+
     void InitializeColorScreenAfterNetwork() {
         if (color_screen_ != nullptr) return;
+#if EPD_PANEL_SOCKET_SWAP
+        ESP_LOGW(kTag,
+                 "★ 座号对调生效：A 座驱动 → CS=GPIO%d BUSY=GPIO%d；"
+                 "B 座驱动 → CS=GPIO%d BUSY=GPIO%d",
+                 EPD_CS_PIN, EPD_BUSY_PIN, EPD_COLOR_CS_PIN, EPD_COLOR_BUSY_PIN);
+#endif
+#if EPD_COLOR_SOCKET_EMPTY
+        ESP_LOGW(kTag, "B 座视为空座：本轮不向其发刷新命令（EPD_COLOR_SOCKET_EMPTY=1）");
+#endif
         // The color panel shares DC/RST with the SSD1619. Keep it completely
         // untouched during provisioning so the fast panel can show the prompt.
-        // FPC2 上电初始化偶发失败：BUSY 引脚上电瞬态/电源未稳，会让极性被误判
-        // 或面板复位后迟迟不释放 BUSY（同一次上电首次激活却曾成功）。复位稳定后
-        // 多试几次即可恢复，避免彩色屏整段不可用。
-#if FPC2_COLOR_COUNT == 3
+        // FPC2 上电初始化偶发失败：面板复位后电源还没稳，PON 会停在忙态。
+        // 重试三次即可恢复，避免彩色屏整段不可用。
+        // 20 寸以下的模组都走这条构造（只差类名）；只有 4.2" 三色（UC1679）
+        // 需要按老接口单独 new 一次。
+#if FPC2_COLOR_COUNT == 3 && EPD_B_PANEL_IC == EPD_IC_UC1679
         auto* candidate = new Uc1679Display([this]() {
-            return display_ != nullptr && display_->IsPanelBusy();
+            return OtherPanelBusy();
         });
 #else
-        auto* candidate = new Ssd2683zaColorPanel([this]() {
-            return display_ != nullptr && display_->IsPanelBusy();
+        auto* candidate = new ColorPanelT([this]() {
+            return OtherPanelBusy();
         });
 #endif
         bool ok = false;
@@ -366,7 +435,141 @@ private:
                         &color_refresh_task_) != pdPASS) {
             ESP_LOGW(kTag, "Cannot create color refresh task");
         }
+#if EPD_PANEL_SELFTEST
+        RunPanelSelftest();
+#endif
     }
+
+#if EPD_PANEL_SELFTEST
+    // 点亮验收：A 屏四色带（黑/黄/红/白）、B 屏三色带（黑/红/白）各刷一次。
+    // 目的只有一个——肉眼确认「驱动能把玻璃点亮」且颜色码表顺序正确；
+    // 之后正常的双屏刷新会覆盖这张图。出货固件把 EPD_PANEL_SELFTEST 置 0。
+    void RunPanelSelftest() {
+        if (selftest_done_.exchange(true)) return;
+        if (inksight_busy_.exchange(true)) {
+            selftest_done_.store(false);  // 正在刷正常内容，下一轮再来
+            return;
+        }
+        ESP_LOGW(kTag, "==== 屏幕自检开始（A 座 CS%d/BUSY%d · B 座 CS%d/BUSY%d）====", EPD_CS_PIN, EPD_BUSY_PIN, EPD_COLOR_CS_PIN, EPD_COLOR_BUSY_PIN);
+#if EPD_A_PANEL_COLORS == 4 && EPD_SELFTEST_PANEL != 2
+        if (color_panel_a_ != nullptr) {
+            uint8_t* packed = static_cast<uint8_t*>(heap_caps_malloc(
+                kColorFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (packed != nullptr) {
+                // 四色码表：0=黑 1=白 2=黄 3=红
+                constexpr uint8_t kBands[4] = {0, 2, 3, 1};
+                const int band = kColorHeight / 4;
+                const size_t row_bytes = kColorWidth / 4;
+                for (int row = 0; row < kColorHeight; ++row) {
+                    const int idx = std::min(row / band, 3);
+                    const uint8_t c = kBands[idx];
+                    const uint8_t packed_byte = static_cast<uint8_t>(
+                        (c << 6) | (c << 4) | (c << 2) | c);
+                    std::memset(packed + row * row_bytes, packed_byte, row_bytes);
+                }
+                ESP_LOGI(kTag, "自检 A 屏：黑/黄/红/白四带");
+                if (color_panel_a_->ShowFrame(packed)) {
+                    ESP_LOGI(kTag, "自检 A 屏完成");
+                } else {
+                    ESP_LOGW(kTag, "自检 A 屏失败");
+                }
+                heap_caps_free(packed);
+            }
+        }
+#endif
+#if EPD_A_PANEL_COLORS == 3 && \
+    (EPD_A_PANEL_IC == EPD_IC_UC8179 || EPD_A_PANEL_IC == EPD_IC_SSD1683) && \
+    EPD_SELFTEST_PANEL != 2
+        if (color_panel_a_ != nullptr) {
+            ESP_LOGI(kTag, "自检 A 座（CS%d/BUSY%d）：黑/红/白三带", EPD_CS_PIN, EPD_BUSY_PIN);
+            if (color_panel_a_->ShowTestPattern()) {
+                ESP_LOGI(kTag, "自检三色屏完成");
+            } else {
+                ESP_LOGW(kTag, "自检三色屏失败");
+            }
+        }
+#endif
+#if EPD_A_PANEL_COLORS == 2 && EPD_A_PANEL_IC == EPD_IC_UC8179 && \
+    EPD_SELFTEST_PANEL != 2
+        // 5.83" 黑白快刷（UC8159）：黑/白/黑/白四带。有任何一条带位置不对，
+        // 说明 stride 或扫描方向不对；四带全对说明驱动已经在正常送帧。
+        if (uc8179_a_ != nullptr) {
+            uint8_t* bw = static_cast<uint8_t*>(heap_caps_malloc(
+                Uc8179Display::kFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (bw != nullptr) {
+                const int band = Uc8179Display::kHeight / 4;
+                for (int row = 0; row < Uc8179Display::kHeight; ++row) {
+                    const bool dark = (row / band) % 2 == 0;
+                    std::memset(
+                        bw + static_cast<size_t>(row) * Uc8179Display::kStride,
+                        dark ? 0x00 : 0xFF, Uc8179Display::kStride);
+                }
+                ESP_LOGW(kTag, "自检 A 座（CS%d/BUSY%d）：黑/白/黑/白 四带",
+                         EPD_CS_PIN, EPD_BUSY_PIN);
+                if (uc8179_a_->ShowFrame(bw)) {
+                    ESP_LOGI(kTag, "自检黑白屏完成");
+                } else {
+                    ESP_LOGW(kTag, "自检黑白屏失败");
+                }
+                heap_caps_free(bw);
+            }
+        }
+#if EPD_A_PANEL_ABLATE
+        // 开机自动消融：把 kVariants 全表按单变量跑一遍，每帧停 3.5 s。
+        // 用户只需要盯屏 + 记「第几帧屏幕动了」，不用连着改代码重烧。
+        if (uc8179_a_ != nullptr) {
+            ESP_LOGW(kTag, "A 座消融即将开始：%d 个变体各刷一帧四带",
+                     Uc8179Display::VariantCount());
+            xTaskCreate(
+                [](void* arg) {
+                    static_cast<Uc8179Display*>(arg)->LabSweep(3500);
+                    vTaskDelete(nullptr);
+                },
+                "epd_ablate", 8192, uc8179_a_, 4, nullptr);
+        }
+#endif
+#endif
+#if (EPD_B_PANEL_IC == EPD_IC_JD79665) && EPD_SELFTEST_PANEL != 1
+        if (color_screen_ != nullptr) {
+            uint8_t* packed = static_cast<uint8_t*>(heap_caps_malloc(
+                kColorFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (packed != nullptr) {
+                // 四色码表：0=黑 1=白 2=黄 3=红
+                constexpr uint8_t kBands[4] = {0, 2, 3, 1};
+                const int band = kColorHeight / 4;
+                const size_t row_bytes = kColorWidth / 4;
+                for (int row = 0; row < kColorHeight; ++row) {
+                    const int idx = std::min(row / band, 3);
+                    const uint8_t c = kBands[idx];
+                    const uint8_t packed_byte = static_cast<uint8_t>(
+                        (c << 6) | (c << 4) | (c << 2) | c);
+                    std::memset(packed + row * row_bytes, packed_byte, row_bytes);
+                }
+                ESP_LOGI(kTag, "自检 B 座（CS%d/BUSY%d）：黑/黄/红/白四带", EPD_COLOR_CS_PIN, EPD_COLOR_BUSY_PIN);
+                if (static_cast<Jd79665ColorPanel*>(color_screen_)
+                        ->ShowFrame(packed)) {
+                    ESP_LOGI(kTag, "自检四色屏完成");
+                } else {
+                    ESP_LOGW(kTag, "自检四色屏失败");
+                }
+                heap_caps_free(packed);
+            }
+        }
+#endif
+#if EPD_B_PANEL_IC == EPD_IC_UC8179 && EPD_SELFTEST_PANEL != 1
+        if (color_screen_ != nullptr) {
+            ESP_LOGI(kTag, "自检 B 屏：黑/红/白三带");
+            if (static_cast<Uc8179ColorPanel*>(color_screen_)->ShowTestPattern()) {
+                ESP_LOGI(kTag, "自检 B 屏完成");
+            } else {
+                ESP_LOGW(kTag, "自检 B 屏失败");
+            }
+        }
+#endif
+        ESP_LOGW(kTag, "==== 屏幕自检结束 ====");
+        inksight_busy_.store(false);
+    }
+#endif
 
     // 把 BW/RED 两平面送显到 FPC2：3-color(SSD1683 BWR) 直接喂两平面；
     // 4-color(SSD2683ZA BWRY) 先打包成 2bpp 帧。两驱动接口不同，在此统一。
@@ -673,9 +876,20 @@ private:
                                      nullptr /* server_refresh_minutes */,
                                      battery_pct, &device_unbound)) {
                 any_ok = true;
+#if EPD_A_PANEL_IC == EPD_IC_UC8179
+                // UC8159C/IL0371 兼容模式：整帧 1bpp 直接送显，不走 SSD1619 的
+                // 差分快刷——控制器不同，且该面板的局部 LUT 会留鬼影。
+                if (uc8179_a_ != nullptr &&
+                    uc8179_a_->ShowFrame(inksight_frame_)) {
+                    ESP_LOGI(kTag, "双屏 A（便签）已刷新（GDEY0583T81 UC8179C 648x480 全刷）");
+                } else {
+                    ESP_LOGW(kTag, "双屏 A UC8159C 刷屏失败");
+                }
+#else
                 display_->RawFrameRefresh(inksight_frame_,
                                           false /* partial 快刷 */);
                 ESP_LOGI(kTag, "双屏 A（便签）已刷新");
+#endif
             } else {
                 ESP_LOGW(kTag, "双屏 A 拉取失败: %s", error.c_str());
             }
@@ -697,7 +911,7 @@ private:
 #if EPD_A_PANEL_COLORS == 4
             if (a_packed_ == nullptr) {
                 a_packed_ = static_cast<uint8_t*>(heap_caps_malloc(
-                    Ssd2683zaColorPanel::kFrameBytes,
+                    kColorFrameBytes,
                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
             }
             const bool a_mem_ok = a_bw_ && a_red_ && a_last_bw_ && a_last_red_ && a_packed_;
@@ -748,21 +962,26 @@ private:
         if (color_screen_ == nullptr) {
             InitializeColorScreenAfterNetwork();
         }
+#if EPD_COLOR_SOCKET_EMPTY
+        // 这一座空着（交叉验证时 FPC2 没插屏）：不发刷新命令。空座上驱动拿不到
+        // 任何忙窗，只会白等 30 s 并把日志刷满 "BUSY did not assert"，对定位
+        // 另一块屏毫无帮助。
+#else
         if (color_screen_ != nullptr && color_screen_->Available()) {
             if (color_bw_ == nullptr) {
                 color_bw_ = static_cast<uint8_t*>(heap_caps_malloc(
-                    Ssd2683zaColorPanel::kWidth / 8 * Ssd2683zaColorPanel::kHeight,
+                    kColorPlaneBytes,
                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
             }
             if (color_red_ == nullptr) {
                 color_red_ = static_cast<uint8_t*>(heap_caps_malloc(
-                    Ssd2683zaColorPanel::kWidth / 8 * Ssd2683zaColorPanel::kHeight,
+                    kColorPlaneBytes,
                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
             }
 #if FPC2_COLOR_COUNT == 4
             if (color_frame_ == nullptr) {
                 color_frame_ = static_cast<uint8_t*>(heap_caps_malloc(
-                    Ssd2683zaColorPanel::kFrameBytes,
+                    kColorFrameBytes,
                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
             }
 #endif  // FPC2_COLOR_COUNT == 4
@@ -799,6 +1018,7 @@ private:
                 ESP_LOGW(kTag, "双屏 B 内存不足");
             }
         }
+#endif  // EPD_COLOR_SOCKET_EMPTY
         // 双屏任一成功取图后落盘未绑定标志，使绑定设备下次不再卡在配对码帧。
         if (any_ok) inksight_device_unbound_.store(device_unbound);
         // 开机跳过首页菜单后，若首次双屏拉取彻底失败（断网/服务器不可达），
@@ -818,18 +1038,18 @@ private:
     void RefreshInkSightColor(bool initial_full_refresh) {
         if (color_bw_ == nullptr) {
             color_bw_ = static_cast<uint8_t*>(heap_caps_malloc(
-                Ssd2683zaColorPanel::kWidth / 8 * Ssd2683zaColorPanel::kHeight,
+                kColorPlaneBytes,
                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         }
         if (color_red_ == nullptr) {
             color_red_ = static_cast<uint8_t*>(heap_caps_malloc(
-                Ssd2683zaColorPanel::kWidth / 8 * Ssd2683zaColorPanel::kHeight,
+                kColorPlaneBytes,
                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         }
 #if FPC2_COLOR_COUNT == 4
         if (color_frame_ == nullptr) {
             color_frame_ = static_cast<uint8_t*>(heap_caps_malloc(
-                Ssd2683zaColorPanel::kFrameBytes,
+                kColorFrameBytes,
                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         }
 #endif  // FPC2_COLOR_COUNT == 4
@@ -922,18 +1142,18 @@ private:
         }
         if (color_bw_ == nullptr) {
             color_bw_ = static_cast<uint8_t*>(heap_caps_malloc(
-                Ssd2683zaColorPanel::kWidth / 8 * Ssd2683zaColorPanel::kHeight,
+                kColorPlaneBytes,
                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         }
         if (color_red_ == nullptr) {
             color_red_ = static_cast<uint8_t*>(heap_caps_malloc(
-                Ssd2683zaColorPanel::kWidth / 8 * Ssd2683zaColorPanel::kHeight,
+                kColorPlaneBytes,
                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         }
 #if FPC2_COLOR_COUNT == 4
         if (color_frame_ == nullptr) {
             color_frame_ = static_cast<uint8_t*>(heap_caps_malloc(
-                Ssd2683zaColorPanel::kFrameBytes,
+                kColorFrameBytes,
                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         }
 #endif  // FPC2_COLOR_COUNT == 4
@@ -1861,7 +2081,11 @@ private:
 #if EPD_ENABLE_COLOR_SCREEN
                         const char* fpc2_key =
 #if FPC2_COLOR_COUNT == 3
+#  if EPD_B_PANEL_IC == EPD_IC_UC8179
+                            "FPC2_UC8179_BWR";
+#  else
                             "FPC2_UC1679_BWR";
+#  endif
 #else
                             "FPC2_SSD2683ZA_BWRY";
 #endif
@@ -1878,6 +2102,102 @@ private:
                         return status;
                     });
 #endif
+        // ── A 座 UC8159 面板实验台 ──────────────────────────────
+        // 目的：把「序列变体 / 位深 / 极性」这三个变量做成运行时可切换的，
+        // 一次烧录就能把组合全跑完，不用再一轮一轮改代码重烧。
+        //
+        // 仅在 A 座选 UC8179（5.83" 黑白快排）时才有意义：其它配置下
+        // uc8179_a_ 根本不存在，这几个工具也不该出现在 MCP 列表里。
+#if EPD_A_PANEL_IC == EPD_IC_UC8179
+        mcp.AddTool("self.epd.lab_status",
+                    "查看 A 座 UC8159 实验台当前参数（variant/bpp/invert/psr）"
+                    "与上一次刷新的忙窗。",
+                    PropertyList(),
+                    [this](const PropertyList&) -> ReturnValue {
+                        if (uc8179_a_ == nullptr) return std::string("A 座未启用 UC8159 驱动");
+                        const auto cfg = uc8179_a_->lab();
+                        char buf[192];
+                        snprintf(buf, sizeof(buf),
+                                 "variant=%d bpp=%d invert=%d psr=0x%02X "
+                                 "last_busy=%lums available=%d",
+                                 cfg.variant, cfg.bpp, cfg.invert, cfg.psr,
+                                 static_cast<unsigned long>(uc8179_a_->last_busy_ms()),
+                                 uc8179_a_->Available() ? 1 : 0);
+                        return std::string(buf);
+                    });
+        mcp.AddTool("self.epd.lab_set",
+                    "设置 A 座 UC8159 参数并立刻用「黑白四带」刷一帧：variant 是消融"
+                    "编号（0 OTP极简 1 PWR 2 TRES 3 TCON 4 PWR+TRES 5 三条全上 "
+                    "6 完整+PON前置 7 完整+TRES800 8 完整+低压12V 9 完整+BTST "
+                    "10 完整+双平面 11 OTP+双平面）；bpp 1 或 4；invert 0/1。"
+                    "结果写入 NVS 重启保持。",
+                    PropertyList({Property("variant", kPropertyTypeInteger, 0, 11),
+                                  Property("bpp", kPropertyTypeInteger, 1, 4),
+                                  Property("invert", kPropertyTypeInteger, 0, 1)}),
+                    [this](const PropertyList& p) -> ReturnValue {
+                        if (uc8179_a_ == nullptr) return std::string("A 座未启用 UC8159 驱动");
+                        Uc8179Display::LabConfig cfg = uc8179_a_->lab();
+                        cfg.variant = p["variant"].value<int>();
+                        cfg.bpp = p["bpp"].value<int>();
+                        cfg.invert = p["invert"].value<int>();
+                        uc8179_a_->SetLabConfig(cfg);
+                        uc8179_a_->SaveLabConfig();
+                        Application::GetInstance().Schedule([this]() {
+                            uc8179_a_->ShowTestPattern(2);
+                        });
+                        char buf[160];
+                        snprintf(buf, sizeof(buf),
+                                 "已设为 variant=%d bpp=%d invert=%d，正在刷四带",
+                                 cfg.variant, cfg.bpp, cfg.invert);
+                        return std::string(buf);
+                    });
+        mcp.AddTool("self.epd.test_pattern",
+                    "用当前参数刷一张测试图：0 全黑 1 全白 2 黑白四带 3 棋盘 4 黑边框。",
+                    PropertyList({Property("pattern", kPropertyTypeInteger, 0, 4)}),
+                    [this](const PropertyList& p) -> ReturnValue {
+                        if (uc8179_a_ == nullptr) return std::string("A 座未启用 UC8159 驱动");
+                        const int pattern = p["pattern"].value<int>();
+                        Application::GetInstance().Schedule([this, pattern]() {
+                            uc8179_a_->ShowTestPattern(pattern);
+                        });
+                        return std::string("已下发测试图 ") + std::to_string(pattern);
+                    });
+        mcp.AddTool("self.epd.lab_sweep",
+                    "自动跑 5 个序列变体 × 1bpp/4bpp 共 10 帧四带图，每帧停 3 秒，"
+                    "串口会打印 [变体N bppM] 与忙窗。盯住屏幕，记下哪一帧出现了条纹。",
+                    PropertyList(),
+                    [this](const PropertyList&) -> ReturnValue {
+                        if (uc8179_a_ == nullptr) return std::string("A 座未启用 UC8159 驱动");
+                        xTaskCreate(
+                            [](void* arg) {
+                                static_cast<Uc8179Display*>(arg)->LabSweep(3000);
+                                vTaskDelete(nullptr);
+                            },
+                            "epd_lab_sweep", 8192, uc8179_a_, 5, nullptr);
+                        return std::string("扫描已启动（约 60~90 秒），请盯住屏幕");
+                    });
+        mcp.AddTool("self.epd.hv_probe",
+                    "黑白交替连刷 N 秒（10~120）。用万用表量 A 座 FPC 的 PREVGH"
+                    "（C55 正极）对 GND：刷新时应出现 ±15V 左右；全程 0V 就是升压"
+                    "电路没工作，改驱动再多次也没用。",
+                    PropertyList({Property("seconds", kPropertyTypeInteger, 10, 120)}),
+                    [this](const PropertyList& p) -> ReturnValue {
+                        if (uc8179_a_ == nullptr) return std::string("A 座未启用 UC8159 驱动");
+                        const int seconds = p["seconds"].value<int>();
+                        xTaskCreate(
+                            [](void* arg) {
+                                auto* pair = static_cast<std::pair<Uc8179Display*, int>*>(arg);
+                                pair->first->LabHvProbe(pair->second);
+                                delete pair;
+                                vTaskDelete(nullptr);
+                            },
+                            "epd_hv_probe", 8192,
+                            new std::pair<Uc8179Display*, int>(uc8179_a_, seconds), 5,
+                            nullptr);
+                        return std::string("开始黑白交替刷 ") + std::to_string(seconds) +
+                               " 秒，现在可以量 PREVGH";
+                    });
+#endif  // EPD_A_PANEL_IC == EPD_IC_UC8179（实验台工具）
         mcp.AddTool("self.storage.status", "查看 TF 卡挂载状态和剩余容量。", PropertyList(),
                     [this](const PropertyList&) -> ReturnValue { return storage_.Status(); });
         mcp.AddTool("self.storage.list", "列出 TF 卡文件。category 可选 images、audio、recordings。",
@@ -1949,7 +2269,38 @@ public:
         InitializePowerAmplifier();
         InitializeI2c();
         display_ = new Ssd1619Display();
-#if EPD_A_PANEL_COLORS == 3
+#if EPD_A_PANEL_COLORS == 3 && EPD_A_PANEL_IC == EPD_IC_SSD1683
+        // 5.83" 三色屏（CS9/BUSY12 座，原理图 FPC2）：SSD1683 协议（0x24/0x26 +
+        // 0x22/0x20）。这个座的面板实测复位与激活期间完全不驱动 BUSY，所以驱动
+        // 只把 BUSY 当诊断信号，命令发完按最慢波形等满即返回，不因 BUSY 静默放弃。
+        // 与四色座共用 DIN/CLK/DC/RST，拉复位前先等对方把波形走完。
+        color_panel_a_ = new Ssd1683ColorPanel(
+            []() { return Jd79665ColorPanel::IsRefreshing(); }, EPD_CS_PIN,
+            EPD_BUSY_PIN);
+        display_->SetExternalColorPanel(true);
+        if (color_panel_a_->Init()) {
+            ESP_LOGW(kTag,
+                     "A 座按 5.83\" 三色（SSD1683）驱动：CS=GPIO%d BUSY=GPIO%d，SSD1619 命令已停用",
+                     EPD_CS_PIN, EPD_BUSY_PIN);
+        } else {
+            ESP_LOGE(kTag, "A 座三色屏（SSD1683）初始化失败，双屏该座内容将无法显示");
+        }
+#elif EPD_A_PANEL_COLORS == 3 && EPD_A_PANEL_IC == EPD_IC_UC8179
+        // 5.83" 三色屏（CS9/BUSY12 座，原理图 FPC2）：两平面 0x10 黑白 + 0x13 红。
+        // 与四色座共用 DIN/CLK/DC/RST，所以传入「四色座是否正在刷新」，拉复位前
+        // 先等对方把波形走完——不能读引脚判忙，两块屏的 BUSY 有效电平相反。
+        color_panel_a_ = new Uc8179ColorPanel(
+            []() { return Jd79665ColorPanel::IsRefreshing(); }, EPD_CS_PIN,
+            EPD_BUSY_PIN);
+        display_->SetExternalColorPanel(true);
+        if (color_panel_a_->Init()) {
+            ESP_LOGW(kTag,
+                     "A 座按 5.83\" 三色（UC8179）驱动：CS=GPIO%d BUSY=GPIO%d，SSD1619 命令已停用",
+                     EPD_CS_PIN, EPD_BUSY_PIN);
+        } else {
+            ESP_LOGE(kTag, "A 座三色屏（UC8179）初始化失败，双屏该座内容将无法显示");
+        }
+#elif EPD_A_PANEL_COLORS == 3
         // A 座三色屏：建一个指向 A 座的实例，接管全部上屏动作。
         // 不走 Init()——它会先刷一张全白探测帧（约 28 s），开机白等半分钟；
         // ConfigurePanel() 本来每次刷新都会复位并重测 BUSY 极性，够用。
@@ -1959,9 +2310,21 @@ public:
         ESP_LOGW(kTag, "A 座按三色屏驱动（SSD1619 命令已停用）：CS=GPIO%d BUSY=GPIO%d",
                  EPD_CS_PIN, EPD_BUSY_PIN);
 #elif EPD_A_PANEL_COLORS == 4
-        // A 座四色屏：SSD2683ZA 与三色屏同座电气兼容，但帧是 2bpp packed，
-        // 由 board 直接调用，Ssd1619Display 不再向该座发任何命令。
-        color_panel_a_ = new Ssd2683zaColorPanel(nullptr, EPD_CS_PIN, EPD_BUSY_PIN);
+        // A 座四色屏：帧是 2bpp packed，由 board 直接调用，Ssd1619Display 不再向
+        // 该座发任何命令。控制器按 EPD_A_PANEL_IC 选：5.83" = JD79665CA（RAM 800
+        // 宽，驱动内部重排），4.2" = SSD2683ZA。
+        // 两座共用 RST，这里传入「B 座是否正在刷新」，拉复位前先等对方走完波形。
+        // 注意 A/B 若同为 JD79665，IsRefreshing() 是同一个静态标志，会互相误判；
+        // 当前配置是 A=JD79665 / B=UC8179，不冲突。
+#if EPD_A_PANEL_IC == EPD_IC_JD79665
+        color_panel_a_ = new Jd79665ColorPanel(
+            []() { return ColorPanelT::IsRefreshing(); }, EPD_CS_PIN,
+            EPD_BUSY_PIN);
+#else
+        color_panel_a_ = new Ssd2683zaColorPanel(
+            []() { return ColorPanelT::IsRefreshing(); }, EPD_CS_PIN,
+            EPD_BUSY_PIN);
+#endif
         display_->SetExternalColorPanel(true);
         if (color_panel_a_->Init()) {
             ESP_LOGW(kTag, "A 座按四色屏驱动（SSD1619 命令已停用）：CS=GPIO%d BUSY=GPIO%d",
@@ -1969,9 +2332,37 @@ public:
         } else {
             ESP_LOGE(kTag, "A 座四色屏初始化失败，双屏 A 内容将无法显示");
         }
+#elif EPD_A_PANEL_IC == EPD_IC_UC8179
+        // A 座 5.83" 黑白快刷（UC8159C/IL0371 兼容）：接法与 A 座四色相同——波形由 board
+        // 直接下发，Ssd1619Display 只保留 LVGL/仪表盘与 1bpp 帧缓冲能力，
+        // 不再向该座发 SSD1619 命令（控制器已经不是 SSD1619 了）。
+        //
+        // 共用 RST：两端互相等对方刷完再拉复位。这里用「对方是否正在刷新」
+        // 判断，而不是读 BUSY 引脚电平——两块屏的 BUSY 有效电平不同（SSD1619
+        // 忙=高，UC8179/JD79665 忙=低），读引脚会得出相反的结论。
+        uc8179_a_ = new Uc8179Display(
+            []() { return ColorPanelT::IsRefreshing(); }, EPD_CS_PIN,
+            EPD_BUSY_PIN);
+        // 实验台参数（variant/bpp/invert/psr）走 NVS：用 self.epd.lab* 调好后
+        // 重启仍然生效，不用每次重新烧录。
+        uc8179_a_->LoadLabConfig();
+        display_->SetExternalColorPanel(true);
+        if (uc8179_a_->Init()) {
+            ESP_LOGW(kTag,
+                     "A 座按 5.83\" 黑白快刷（GDEY0583T81 UC8179C，648x480）驱动：CS=GPIO%d BUSY=GPIO%d，SSD1619 命令已停用",
+                     EPD_CS_PIN, EPD_BUSY_PIN);
+        } else {
+            ESP_LOGE(kTag, "A 座 UC8159C 初始化失败，双屏 A 内容将无法显示");
+        }
 #else
         ESP_LOGI(kTag, "A 座按黑白屏（SSD1619）驱动：CS=GPIO%d BUSY=GPIO%d",
                  EPD_CS_PIN, EPD_BUSY_PIN);
+#endif
+#if EPD_PANEL_BRINGUP
+        // 单座深度诊断：放到独立任务里、开机 4 s 后跑。放在构造函数里同步跑的话
+        // 日志落在串口刚起来的头几百毫秒，抓日志时最容易被截掉（上一版就是这样）。
+        // 探针内部会拿总线锁，和刷新任务互斥，不会抢同一根 RST。
+        StartPanelBringUpProbeTask();
 #endif
         display_->dashboard().SetBookImageLoader(
             [this](const std::string& name) { return LoadBookImage(name); });

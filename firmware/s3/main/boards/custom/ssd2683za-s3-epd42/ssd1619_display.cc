@@ -611,13 +611,29 @@ void Ssd1619Display::InitializePanel() {
     // Do not depend on OTP/power-on defaults. A controller can acknowledge
     // SPI and toggle BUSY while its analogue gate/source supplies are still
     // disabled, which looks exactly like a successful refresh with no image.
-    // 300 gate lines: 299 = 0x012B, GD=0, SM=0, TB=0.
-    const uint8_t driver_output[] = {0x2b, 0x01, 0x00};
+    //
+    // 栅极数必须跟着实际面板走：0x01 的 MUX 与 0x44/0x45 的 Y 窗口是两处独立
+    // 配置，把 MUX 写死成 299 而 menuconfig 选了 5.83"(480) 时，RAM 里 480 行
+    // 会往 300 行的栅极上塞，下半屏叠到上半屏、出图撕裂。这里直接由
+    // DISPLAY_HEIGHT 推导，4.2"(300) 时仍是 0x012B，与改动前完全一致。
+    const uint16_t mux = static_cast<uint16_t>(DISPLAY_HEIGHT - 1);
+    const uint8_t driver_output[] = {
+        static_cast<uint8_t>(mux & 0xff),
+        static_cast<uint8_t>((mux >> 8) & 0x01),  // MUX[8]；GD/SM/TB 恒 0
+        0x00};
     Command(0x01, driver_output, sizeof(driver_output));
 
-    // SSD1619 4.2-inch reference booster soft-start values.
+#if EPD_A_PANEL_OTP_ANALOG
+    // E042A255（SEEKINK 4.2" B/W）：DC-DC 与波形都固化在面板 OTP 里，规格书
+    // 明确「Waveform stored in On-chip OTP」。这里一条模拟参数都不写，
+    // 全刷由 0x22=0xF7 让控制器自装 OTP 波形。
+    ESP_LOGI(kTag, "A 座面板 E042A255（4.2\" B/W）%dx%d，MUX=%u，升压走 OTP",
+             DISPLAY_WIDTH, DISPLAY_HEIGHT, static_cast<unsigned>(mux));
+#else
+    // 早期 4.2" 黑白屏的 SSD1619 参考升压软启动参数。
     const uint8_t booster[] = {0xd7, 0xd6, 0x9d};
     Command(0x0c, booster, sizeof(booster));
+#endif
 
     // Use the controller's internal temperature sensor for OTP waveform
     // compensation. Without this selection some modules never start a LUT.
@@ -803,6 +819,13 @@ bool Ssd1619Display::RefreshOnce(const uint8_t* data, bool partial) {
     if (!panel_initialized_) InitializePanel();
     if (panel_faulted_) return false;
 
+    // 上电 / 被 FPC2 复位后重初始化的第一帧必须全刷：此时 0x26（旧画面参考
+    // 平面）还是复位残留值，拿它做差分只会驱动「恰好变了的那几个点」，屏幕
+    // 停在未知的旧状态上，看起来像「刷了但只有一小块动了」。
+    if (partial && !base_frame_valid_) {
+        ESP_LOGI(kTag, "尚无有效基准帧，本次改为全刷");
+        partial = false;
+    }
     if (partial) {
         int x_start = static_cast<int>(kStride);
         int x_end = -1;

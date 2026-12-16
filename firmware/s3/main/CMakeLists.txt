@@ -136,6 +136,16 @@ if(BOARD_TYPE STREQUAL "ssd2683za-s3-epd42")
         ${CMAKE_CURRENT_SOURCE_DIR}/boards/custom/ssd2683za-s3-epd42/album_photo.cc)
     list(REMOVE_ITEM BOARD_SOURCES ${EPD42_ALBUM_PHOTO_SOURCE})
     list(APPEND BOARD_SOURCES ${EPD42_ALBUM_PHOTO_SOURCE})
+    # 5.83" 双屏驱动（A=JD79665CA 四色 / B=UC8179 三色，另有历史黑白 A 座驱动）。
+    # GLOB 只在 cmake 配置时求值，新增文件不会自动进入增量构建，这里显式注册一次。
+    set(EPD42_583_PANEL_SOURCES
+        ${CMAKE_CURRENT_SOURCE_DIR}/boards/custom/ssd2683za-s3-epd42/uc8179_display.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/boards/custom/ssd2683za-s3-epd42/uc8179_color_panel.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/boards/custom/ssd2683za-s3-epd42/ssd1683_color_panel.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/boards/custom/ssd2683za-s3-epd42/jd79665_color_panel.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/boards/custom/ssd2683za-s3-epd42/panel_probe.cc)
+    list(REMOVE_ITEM BOARD_SOURCES ${EPD42_583_PANEL_SOURCES})
+    list(APPEND BOARD_SOURCES ${EPD42_583_PANEL_SOURCES})
 endif()
 # 7.3 寸七彩板（ssd2683za-s3-epd73f）复用 epd42 板级目录里的公共外设代码
 # （显示/看板/TF 卡/InkSight 等）；板级定义文件由 73f 目录提供：
