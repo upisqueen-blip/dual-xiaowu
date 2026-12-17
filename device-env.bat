@@ -23,7 +23,13 @@ REM ============================================================
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
 set "ROOT=%~dp0"
-set "HDR=%ROOT%firmware\s3\main\boards\custom\ssd2683za-s3-epd42\local_server.h"
+REM The board is compiled from ..\firmware-dual (that tree owns build\ + the
+REM SSD2683 BW driver). Older copies of this script wrote firmware\s3, which is
+REM NOT the tree that gets flashed - the override silently never applied.
+set "HDR=%ROOT%..\firmware-dual\main\boards\custom\ssd2683za-s3-epd42\local_server.h"
+if not exist "%ROOT%..\firmware-dual\main\boards\custom\ssd2683za-s3-epd42" (
+    set "HDR=%ROOT%firmware\s3\main\boards\custom\ssd2683za-s3-epd42\local_server.h"
+)
 set "MODE=%~1"
 set "DOFLASH=%~2"
 if "%MODE%"=="" set "MODE=status"
@@ -119,7 +125,7 @@ if /i "%DOFLASH%"=="flash" goto :flash
 echo  The device only reads this at boot, so rebuild + flash it:
 echo      device-env.bat %MODE% flash
 echo  or in an ESP-IDF window:
-echo      cd firmware\s3 ^&^& idf.py build ^&^& idf.py flash
+echo      cd firmware-dual ^&^& idf.py build ^&^& idf.py flash
 exit /b 0
 
 REM ------------------------------------------------------------
@@ -132,12 +138,12 @@ if not defined IDF_PATH (
     ) else (
         echo [error] ESP-IDF not found at %USERPROFILE%\esp\v5.5.2\esp-idf
         echo         Open an "ESP-IDF" prompt and run:
-        echo             cd firmware\s3 ^&^& idf.py build ^&^& idf.py flash
+        echo             cd firmware-dual ^&^& idf.py build ^&^& idf.py flash
         pause
         exit /b 1
     )
 )
-cd /d "%ROOT%firmware\s3"
+cd /d "%ROOT%..\firmware-dual"
 echo [build] ninja -C build
 ninja -C build
 if errorlevel 1 (
